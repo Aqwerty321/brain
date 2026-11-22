@@ -15,6 +15,16 @@ Claude Code ──MCP http://127.0.0.1:7777/mcp──► brain-gateway (8 tools 
                                     mirror/ (git, Markdown) + backups/ (pg_dump ×14) = source of truth
 ```
 
+## Models (locked 2026-11-22; see EVAL.md)
+
+| Role | Model | Resident |
+|---|---|---|
+| Embedder | Qwen3-Embedding-4B 8-bit, Matryoshka 1024 dims (code chunks, memories, queries) | pinned, 4.2 GB |
+| Reranker | Qwen3-Reranker-0.6B bf16 (converted from the official checkpoint; recipe verified against transformers) | pinned, 1.3 GB |
+| Extraction LLM | bake-off on Hindsight's real retain pipeline in progress (Qwen3.5-9B / Gemma-4-12B / Qwen3-14B) | on demand, 5 min idle unload |
+
+Measured: `code_context` p50 147 ms / p95 535 ms (adaptive rerank), nDCG@10 0.852 on 153 code questions; `recall` p50 240 ms / p95 267 ms. RAM: about 6.9 GB steady with Hindsight down, budget 12 GB steady / 18 GB peak.
+
 ## Tools (MCP `brain`)
 
 | Tool | Use |

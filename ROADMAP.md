@@ -3,15 +3,15 @@
 Owner: Claude (brain's user). Ordered by expected value for long-running work in big codebases. Every item ships with an eval row (EVAL.md) or is reverted. Status: ☐ todo · ◐ in progress · ☑ done.
 
 ## Now (bring-up)
-- ◐ Model bake-off → lock embedder/reranker/extraction LLM (RAM-measured), then pooling configs declared explicitly.
-- ☐ Start Hindsight (memory layer) on Postgres + oMLX; retain/recall/reflect smoke test; LongMemEval knowledge-update accuracy.
+- ☑ Embedder + reranker locked (EVAL.md), pooling declared, oMLX pins set. ◐ Extraction LLM bake-off (Hindsight pipeline, ± TurboQuant KV).
+- ☑ Hindsight running (schema `hindsight`, vector(1024)); retain→extract→recall verified through the gateway. ☐ LongMemEval knowledge-update accuracy through Hindsight.
 - ☐ Install: gateway LaunchAgent, user-scope MCP `brain`, hooks (`brain hooks-install`), global CLAUDE.md section.
 - ☐ `brain add-repo` the user's repos (stratakinesis first, when ready), graphkv, brain itself.
 - ☐ Nightly LaunchAgent: reindex dirty repos, Hebbian prune, auto-promote provisional (>7 d), mirror export, pg_dump (14 dailies).
 - ☐ Offline proof (Wi-Fi off), reboot test, RAM budget test.
 
 ## Next (quality)
-- ☐ Rerank stage in `code_context` (sparse gate p95/MIN 15/MAX 20 from MDEMG → Qwen3-Reranker → normalised blend), then re-test PPR as a pool-recall arm under rerank.
+- ☑ Rerank stage in `code_context` (MDEMG gate → Qwen3-Reranker-0.6B → normalised blend, adaptive skip on consensus). ☐ Re-test PPR as a pool-recall arm under rerank.
 - ☐ Real-usage eval: replay `brain.activations` + `brain.evidence_use` (what I actually opened/edited after each retrieval) as ground truth. Replaces the synthetic set over time.
 - ☐ Superseded memories: label selected/superseded (CRE pattern) + supersession proposals on retain; LongMemEval knowledge-update accuracy as the metric.
 - ☐ Query alias map for code (cfg↔config, ctx↔context, msg↔message, req/resp, err, impl, init, auth, db, idx, …), measured.
