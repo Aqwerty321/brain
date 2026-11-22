@@ -153,6 +153,9 @@ def run_rerank(a) -> None:
                 break
         pools.append(pool)
     base_ranked = [keys_from_idx(chunks, p) for p in pools]
+    (RESULTS / "rerank_pools.json").write_text(json.dumps({
+        "rows": rows, "instruction": RERANK_INSTRUCTION, "max_chars": a.max_chars,
+        "pools": [[{"key": chunks[i].key, "text": chunks[i].text[: a.max_chars]} for i in p] for p in pools]}))
     out = {"set": a.set, "embedder": a.embedder, "top": a.top, "runs": [{"name": "no-rerank (hybrid pool order)", "metrics": score_rows(rows, base_ranked)}]}
     print(out["runs"][0]["name"], out["runs"][0]["metrics"]["all"], flush=True)
     pid = pid_on_port(8000)
@@ -181,6 +184,78 @@ def run_rerank(a) -> None:
     print("->", dest)
 
 
+MEMORY_INSTRUCTION = "Given a user's question, retrieve past conversation turns that contain the answer"
+LME = ROOT / "data/raw/longmemeval/longmemeval_s_cleaned.json"
+
+
+def lme_subset(n_ku: int = 40, n_other: int = 20, seed: int = 7) -> list[dict]:
+    """Seeded sample: knowledge-update questions (the superseded-fact case) + other answerable types."""
+    import random
+    d = json.loads(LME.read_text())
+    rng = random.Random(seed)
+    ku = [q for q in d if q["question_type"] == "knowledge-update"]
+    others = [q for q in d if q["question_type"] != "knowledge-update" and "abs" not in q["question_id"]]
+    rng.shuffle(ku)
+    rng.shuffle(others)
+    return ku[:n_ku] + others[:n_other]
+
+
+def lme_rounds(sub: list[dict]) -> tuple[list[str], list[str]]:
+    """Unique (round_text, session_id) over the subset's haystacks; a round = user turn + reply."""
+    texts, sids, seen = [], [], set()
+    for q in sub:
+        for sid, date, sess in zip(q["haystack_session_ids"], q["haystack_dates"], q["haystack_sessions"]):
+            if sid in seen:
+                continue
+            seen.add(sid)
+            for t in sess:  # user turns carry the user's facts; production memories are short facts too
+                if t["role"] != "user":
+                    continue
+                texts.append(f"[{date}] {t['content']}"[:600])
+                sids.append(sid)
+    return texts, sids
+
+
+def run_memory(a) -> None:
+    sub = lme_subset()
+    texts, sids = lme_rounds(sub)
+    sid_arr = np.array(sids)
+    out = {"set": "longmemeval_s_cleaned subset", "n_queries": len(sub), "n_rounds": len(texts), "runs": []}
+    rows = [{"type": q["question_type"], "relevant": q["answer_session_ids"]} for q in sub]
+    pid = pid_on_port(8000)
+    for model in a.models.split(","):
+        omlx.unload_all()
+        time.sleep(2)
+        cache = RESULTS / f"emb_lme_{model}.npy"
+        t = time.perf_counter()
+        if cache.exists():
+            doc = np.load(cache)
+            idx_s = None
+        else:
+            doc = omlx.embed(model, texts, batch=a.batch)
+            idx_s = time.perf_counter() - t
+            np.save(cache, doc)
+        qv = omlx.embed_queries(model, [q["question"] for q in sub], instruction=MEMORY_INSTRUCTION)
+        full = doc.shape[1]
+        for d in sorted({full, *[int(x) for x in a.dims.split(",") if x and int(x) < full]}, reverse=True):
+            D = doc[:, :d] / np.linalg.norm(doc[:, :d], axis=1, keepdims=True)
+            Q = qv[:, :d] / np.linalg.norm(qv[:, :d], axis=1, keepdims=True)
+            ranked = []
+            for qi, q in enumerate(sub):
+                mask = np.isin(sid_arr, q["haystack_session_ids"])
+                idx = np.nonzero(mask)[0]
+                sims = D[idx] @ Q[qi]
+                order = idx[np.argsort(-sims)]
+                ranked.append([sids[i] for i in order])  # metrics dedup -> session ranking by best round
+            run = {"name": f"memory-dense:{model}:{d}", "model": model, "dims": d,
+                   "metrics": score_rows(rows, ranked), "index_s": round(idx_s, 1) if idx_s else None}
+            out["runs"].append(run)
+            print(run["name"], run["metrics"]["all"], "| knowledge-update", run["metrics"].get("knowledge-update"), flush=True)
+    dest = RESULTS / f"bakeoff_memory_{time.strftime('%Y%m%d-%H%M%S')}.json"
+    dest.write_text(json.dumps(out, indent=1))
+    print("->", dest)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -196,8 +271,12 @@ def main() -> None:
     r.add_argument("--models", required=True)
     r.add_argument("--top", type=int, default=50)
     r.add_argument("--max-chars", type=int, default=2000)
+    m = sub.add_parser("memory")
+    m.add_argument("--models", required=True)
+    m.add_argument("--dims", default="1024,512")
+    m.add_argument("--batch", type=int, default=32)
     a = ap.parse_args()
-    run_embed(a) if a.cmd == "embed" else run_rerank(a)
+    {"embed": run_embed, "rerank": run_rerank, "memory": run_memory}[a.cmd](a)
 
 
 if __name__ == "__main__":

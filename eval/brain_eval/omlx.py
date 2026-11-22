@@ -37,14 +37,20 @@ def unload_all() -> None:
         unload(m["id"])
 
 
-def embed(model: str, texts: list[str], dims: int | None = None, batch: int = 32) -> np.ndarray:
-    out: list[list[float]] = []
-    for i in range(0, len(texts), batch):
-        body = {"model": model, "input": texts[i : i + batch]}
+def embed(model: str, texts: list[str], dims: int | None = None, batch: int = 32, sort_by_length: bool = True) -> np.ndarray:
+    """Embed texts. Inputs are globally sorted by length before batching (and restored after):
+    a batch pads to its longest member, and oMLX only sorts within one request, so mixed-length
+    requests spend most compute on padding. Measured in EVAL.md (batching row)."""
+    order = sorted(range(len(texts)), key=lambda i: len(texts[i])) if sort_by_length else list(range(len(texts)))
+    out: list[list[float] | None] = [None] * len(texts)
+    for i in range(0, len(order), batch):
+        idx = order[i : i + batch]
+        body = {"model": model, "input": [texts[j] for j in idx]}
         if dims:
             body["dimensions"] = dims
         data = _post("/v1/embeddings", body)["data"]
-        out.extend(d["embedding"] for d in sorted(data, key=lambda d: d["index"]))
+        for d in data:
+            out[idx[d["index"]]] = d["embedding"]
     arr = np.asarray(out, dtype=np.float32)
     arr /= np.linalg.norm(arr, axis=1, keepdims=True) + 1e-12
     return arr

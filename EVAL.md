@@ -11,3 +11,9 @@ Every change to models, patches or fusion weights gets a row. Harness: `eval/bra
 | docs | 3–5 long docs (you to choose) | ~50 | doc-tree node ids | not started |
 
 Query types (code): `locate` (LLM, no identifiers), `handled` (LLM, "where is … handled"), `callers` (template, GT = production callers via SCIP calls), `symbol` (template identifier lookup).
+
+## Optimisations (§4.6)
+
+| Date | Change | Measurement | Result | Kept |
+|---|---|---|---|---|
+| 2026-11-22 | Embedding client sorts inputs globally by length before batching (oMLX only sorts within a request) | 640 real stratakinesis chunks, Qwen3-Embedding-0.6B-8bit, batch 32 | 33.4 s → 13.3 s (**2.5× faster**); vectors identical (max \|cos−1\| 2.4e-7) | yes (`brain_eval/omlx.py`, and the gateway's embed client) |
