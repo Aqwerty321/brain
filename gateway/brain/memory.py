@@ -1,0 +1,136 @@
+"""Memory layer client: Hindsight HTTP API + write governance (brain.memory_docs).
+
+Banks: `global`, plus `repo-<slug>` per repo. One Hindsight document per retain, so rejecting a
+provisional memory is a true delete (DELETE /documents/{id}). Status lives in brain.memory_docs and
+is applied at fusion time (provisional items rank slightly lower)."""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import uuid
+
+import httpx
+
+from .db import aconnect
+from .redact import mostly_secret, redact
+
+HINDSIGHT = "http://127.0.0.1:8888"
+KINDS = ("fact", "decision", "preference", "observation", "constraint", "state")
+
+
+def bank_for(scope: str, repo: str | None) -> str:
+    return "global" if scope == "global" or not repo else f"repo-{repo}"
+
+
+class Memory:
+    def __init__(self, timeout: float = 30.0):
+        self.http = httpx.AsyncClient(base_url=HINDSIGHT, timeout=timeout)
+        self._banks: set[str] = set()
+
+    async def close(self) -> None:
+        await self.http.aclose()
+
+    async def healthy(self) -> bool:
+        try:
+            return (await self.http.get("/health", timeout=2.0)).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    async def ensure_bank(self, bank: str) -> None:
+        if bank in self._banks:
+            return
+        r = await self.http.get(f"/v1/default/banks/{bank}")
+        if r.status_code == 404:
+            r = await self.http.put(f"/v1/default/banks/{bank}", json={"name": bank})
+            r.raise_for_status()
+        self._banks.add(bank)
+
+    # ------------------------------------------------------------------ write path
+    async def retain(self, content: str, *, kind: str, scope: str, repo: str | None, source: str,
+                     session_id: str | None = None, context: str | None = None) -> dict:
+        if kind not in KINDS:
+            raise ValueError(f"kind must be one of {KINDS}")
+        clean, found = redact(content)
+        if found and mostly_secret(content, clean):
+            return {"stored": False, "reason": f"refused: content is mostly secrets ({', '.join(found)})"}
+        bank = bank_for(scope, repo)
+        await self.ensure_bank(bank)
+        doc_id = f"brain-{uuid.uuid4().hex[:16]}"
+        item = {
+            "content": clean,
+            "timestamp": dt.datetime.now(dt.UTC).isoformat(),
+            "context": context or kind,
+            "document_id": doc_id,
+            "tags": [f"kind:{kind}", f"src:{source}"],
+            "metadata": {"kind": kind, "source": source, "session": session_id or "", "repo": repo or ""},
+        }
+        r = await self.http.post(f"/v1/default/banks/{bank}/memories", json={"items": [item], "async": True})
+        r.raise_for_status()
+        status = "approved" if source == "user" else "provisional"
+        async with await aconnect() as conn:
+            await conn.execute(
+                """INSERT INTO brain.memory_docs (document_id, bank, repo, kind, source, status, content, redactions, session_id)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (doc_id, bank, repo, kind, source, status, clean, found, session_id))
+            await conn.execute(
+                "INSERT INTO brain.events (kind, scope, session_id, payload) VALUES ('memory.retained', %s, %s, %s::jsonb)",
+                (bank, session_id, json.dumps({"document_id": doc_id, "kind": kind, "repo": repo})))
+            await conn.execute("NOTIFY brain_events")
+        return {"stored": True, "document_id": doc_id, "bank": bank, "status": status, "redacted": found}
+
+    # ------------------------------------------------------------------ read path
+    async def recall(self, bank: str, query: str, max_tokens: int = 4096, budget: str = "mid") -> list[dict]:
+        await self.ensure_bank(bank)
+        r = await self.http.post(f"/v1/default/banks/{bank}/memories/recall",
+                                 json={"query": query, "max_tokens": max_tokens, "budget": budget})
+        r.raise_for_status()
+        return r.json().get("results", [])
+
+    async def reflect(self, bank: str, query: str, max_tokens: int = 1500) -> str:
+        await self.ensure_bank(bank)
+        r = await self.http.post(f"/v1/default/banks/{bank}/reflect", json={"query": query, "max_tokens": max_tokens},
+                                 timeout=300.0)
+        r.raise_for_status()
+        data = r.json()
+        return data.get("text") or data.get("answer") or str(data)
+
+    async def statuses(self, document_ids: list[str]) -> dict[str, str]:
+        if not document_ids:
+            return {}
+        async with await aconnect() as conn:
+            cur = await conn.execute("SELECT document_id, status FROM brain.memory_docs WHERE document_id = ANY(%s)", (document_ids,))
+            return dict(await cur.fetchall())
+
+    # ------------------------------------------------------------------ governance
+    async def forget(self, memory_id: str, reason: str = "") -> str:
+        """memory_id = a gateway document_id (brain-…) -> hard delete of that retain; or a Hindsight
+        memory unit id -> invalidated (soft, restorable)."""
+        async with await aconnect() as conn:
+            cur = await conn.execute("SELECT bank FROM brain.memory_docs WHERE document_id=%s", (memory_id,))
+            row = await cur.fetchone()
+            if row:
+                r = await self.http.delete(f"/v1/default/banks/{row[0]}/documents/{memory_id}")
+                if r.status_code not in (200, 204, 404):
+                    r.raise_for_status()
+                await conn.execute("UPDATE brain.memory_docs SET status='rejected', decided_at=now(), decided_by='forget' WHERE document_id=%s", (memory_id,))
+                return f"deleted document {memory_id} from {row[0]}"
+        for bank in sorted(self._banks) or ["global"]:
+            r = await self.http.patch(f"/v1/default/banks/{bank}/memories/{memory_id}", json={"state": "invalidated", "reason": reason or "forget"})
+            if r.status_code < 300:
+                return f"invalidated memory {memory_id} in {bank}"
+        return f"no memory {memory_id} found"
+
+    async def pending(self, limit: int = 30) -> list[tuple]:
+        async with await aconnect() as conn:
+            cur = await conn.execute(
+                """SELECT document_id, bank, kind, source, created_at, left(content, 300) FROM brain.memory_docs
+                   WHERE status='provisional' ORDER BY created_at DESC LIMIT %s""", (limit,))
+            return await cur.fetchall()
+
+    async def decide(self, document_id: str, approve: bool, by: str = "user") -> str:
+        if approve:
+            async with await aconnect() as conn:
+                await conn.execute("UPDATE brain.memory_docs SET status='approved', decided_at=now(), decided_by=%s WHERE document_id=%s",
+                                   (by, document_id))
+            return f"approved {document_id}"
+        return await self.forget(document_id, reason=f"rejected by {by}")
