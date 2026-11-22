@@ -31,16 +31,31 @@ STATE: dict = {}
 
 
 # ---------------------------------------------------------------------------- repo / scope resolution
+_REPO_CACHE: dict[str, tuple[float, str | None]] = {}
+
+
 async def repo_for_path(path: str | None) -> str | None:
-    """The registered repo whose root contains `path` (longest root wins)."""
+    """The registered repo for `path`: the path's OWN git toplevel matched exactly (a separate repo nested
+    inside a registered one is not attributed to the outer repo); for non-git directories (e.g. an eval
+    snapshot), the longest registered root that contains the path. Cached 60 s (runs on every hook)."""
     if not path:
         return None
+    hit = _REPO_CACHE.get(path)
+    if hit and time.monotonic() - hit[0] < 60:
+        return hit[1]
+    from .bootstrap import git_root
+    root = await asyncio.to_thread(git_root, Path(path))
     async with await aconnect() as conn:
-        cur = await conn.execute(
-            "SELECT slug FROM code.repos WHERE %s = root OR %s LIKE root || '/%%' ORDER BY length(root) DESC LIMIT 1",
-            (path, path))
+        if root is not None:
+            cur = await conn.execute("SELECT slug FROM code.repos WHERE root=%s", (str(root),))
+        else:
+            cur = await conn.execute(
+                "SELECT slug FROM code.repos WHERE %s = root OR %s LIKE root || '/%%' ORDER BY length(root) DESC LIMIT 1",
+                (path, path))
         row = await cur.fetchone()
-    return row[0] if row else None
+    slug = row[0] if row else None
+    _REPO_CACHE[path] = (time.monotonic(), slug)
+    return slug
 
 
 def header_repo(ctx: Context | None) -> str | None:
@@ -364,6 +379,7 @@ async def ensure_repo(cwd: str | None) -> tuple[str | None, str | None]:
         if not bcfg.get("auto_bootstrap", True) or any(fnmatch.fnmatch(str(root), os.path.expanduser(pat)) for pat in bcfg.get("bootstrap_exclude", [])):
             return None, None
         slug = repo_slug(root)
+        _REPO_CACHE.clear()
         if slug not in BOOTSTRAPS or BOOTSTRAPS[slug].done():
             BOOTSTRAPS[slug] = asyncio.create_task(asyncio.to_thread(bootstrap, root, slug, True, False))
         return slug, (f"brain: first session in `{slug}` ({root}). Bootstrapping it in the background (code index, docs, "
@@ -371,11 +387,11 @@ async def ensure_repo(cwd: str | None) -> tuple[str | None, str | None]:
                       f"finishes (usually < 1 min); pass repo='{slug}' to brain tools.")
     head = (await asyncio.to_thread(subprocess.run, ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)).stdout.strip()
     async with await aconnect() as conn:
-        cur = await conn.execute("SELECT head_commit FROM code.repos WHERE slug=%s", (slug,))
+        cur = await conn.execute("SELECT head_commit, root FROM code.repos WHERE slug=%s", (slug,))
         row = await cur.fetchone()
-    if row and head and row[0] != head and (slug not in BOOTSTRAPS or BOOTSTRAPS[slug].done()):
+    if row and head and row[0] != head and Path(row[1]).resolve() == Path(root).resolve() and (slug not in BOOTSTRAPS or BOOTSTRAPS[slug].done()):
         from .code.indexer import index_repo
-        BOOTSTRAPS[slug] = asyncio.create_task(asyncio.to_thread(index_repo, root, slug, None, False))
+        BOOTSTRAPS[slug] = asyncio.create_task(asyncio.to_thread(index_repo, Path(row[1]), slug, None, False))
         return slug, f"brain: `{slug}` moved to {head[:8]} since the last index; reindexing changed files in the background."
     return slug, None
 

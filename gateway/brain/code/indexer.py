@@ -171,9 +171,14 @@ def git_heat(root: Path, since: str = "2.years") -> tuple[dict[str, tuple[int, i
     return heat, pairs
 
 
-def index_repo(root: Path, slug: str | None = None, exclude: list[str] | None = None, verbose: bool = True) -> IndexReport:
+def index_repo(root: Path, slug: str | None = None, exclude: list[str] | None = None, verbose: bool = True,
+               allow_move: bool = False) -> IndexReport:
     root = root.resolve()
     slug = slug or repo_slug(root)
+    with connect() as conn:  # never silently re-point an existing slug at a different directory
+        row = conn.execute("SELECT root FROM code.repos WHERE slug=%s", (slug,)).fetchone()
+    if row and Path(row[0]).resolve() != root and not allow_move:
+        raise ValueError(f"slug {slug!r} is registered for {row[0]}, not {root}; pass allow_move=True to move it")
     exclude = exclude if exclude is not None else DEFAULT_EXCLUDE
     rep = IndexReport(slug)
     t0 = time.perf_counter()
