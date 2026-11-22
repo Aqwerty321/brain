@@ -507,7 +507,11 @@ class CodeContext:
     def _search_hits(self, conn, query: str, k: int) -> list[Hit]:
         hits: dict[str, Hit] = {}
 
+        arm_top: dict[str, str] = {}
+
         def add(rank_list: list[str], weight: float, why: str):
+            if rank_list:
+                arm_top.setdefault(why, rank_list[0])
             for r, key in enumerate(rank_list):
                 h = hits.setdefault(key, Hit(key))
                 h.score += weight / (60 + r + 1)
@@ -553,7 +557,12 @@ class CodeContext:
         ranked = sorted(hits.values(), key=lambda h: -h.score)
         w = rerank_weight()
         if w > 0 and len(ranked) > 1:
-            ranked = self._rerank(conn, query, ranked[:50], w) + ranked[50:]
+            import os as _os
+            agree = sum(1 for top in arm_top.values() if top == ranked[0].key)
+            if _os.getenv("BRAIN_CODE_RERANK_ADAPTIVE", "1") == "1" and agree >= 2:
+                ranked[0].why.append(f"consensus x{agree}")  # independent arms agree on #1: skip the reranker
+            else:
+                ranked = self._rerank(conn, query, ranked[:50], w) + ranked[50:]
         return ranked[:k]
 
     def _rerank(self, conn, query: str, pool: list[Hit], w: float) -> list[Hit]:

@@ -93,3 +93,42 @@ Real code-chunk vectors (Qwen3-Embedding-8B-DWQ, Matryoshka 1024), 300 held-out 
 | Qwen3-Reranker-4B 8bit (sgrankin) | 0.845 | **0.751** | **0.737** | 8,111 / 12,943 ms | 4.10 |
 
 Reading: reranking adds +0.08–0.10 nDCG. The 4B adds only +0.01 over the 0.6B, at 7× the latency and 3–5× the RAM. Latency is dominated by tokens scored (50 docs × up to 2,000 chars). The levers are the MDEMG sparse gate (≤ 20 candidates) and shorter rerank text (~800 chars: signature + docstring + head). Final choice is made on the end-to-end pipeline benchmark below.
+
+## Fair reranker comparison on identical top-20 pools (2,000-char docs)
+
+| Reranker | r@10 | nDCG@10 | MRR | p50 (20 docs) | footprint |
+|---|---|---|---|---|---|
+| none | 0.793 | 0.655 | 0.631 | — | — |
+| zerank-2 8bit (direct MLX, its own recipe) | 0.825 | 0.726 | 0.709 | (unbatched script) | 4.1 GB |
+| Qwen3-Reranker-0.6B bf16 | 0.816 | 0.728 | 0.726 | 484 ms | 1.23 GB |
+| Qwen3-Reranker-4B 8bit | 0.829 | 0.745 | 0.736 | 3,315 ms | 4.10 GB |
+
+**zerank-2 rejected:** it ties the 0.6B at 3× the RAM and would need an oMLX serving patch. **4B rejected:** +0.017 nDCG for 7× the latency.
+
+## End-to-end `code_context` (real pipeline, 153 q): model choice + latency levers
+
+Arms: bm25 0.5 + symbol 0.5 + dense 0.5, RRF k 60; rerank blend w 0.7 on min-max-normalised fused scores; MDEMG sparse gate (p95, MIN/MAX). Latency is the whole call: query embedding + SQL/BM25 + pgvector + rerank, warm.
+
+| Config | r@10 | nDCG@10 | MRR | p50 / p95 ms | search-intent p50 / p95 ms |
+|---|---|---|---|---|---|
+| v0: lexical + symbol only | 0.843 | 0.725 | 0.691 | 7 / 11 | — |
+| 0.6B emb + rerank 0.6B (20 × 800 chars) | 0.922 | 0.831 | 0.802 | 354 / 420 | 384 / 427 |
+| 4B emb + rerank 0.6B (20 × 800) | 0.935 | 0.852 | 0.824 | 416 / 520 | 446 / 530 |
+| 8B-DWQ emb + rerank 0.6B (20 × 800) | 0.928 | 0.842 | 0.814 | 523 / 602 | 555 / 606 |
+| 4B emb + rerank 0.6B (12 × 500) | 0.915 | 0.846 | 0.824 | 354 / 411 | 375 / 422 |
+| 4B emb, no rerank | 0.915 | 0.826 | 0.798 | 129 / 159 | 151 / 161 |
+| **4B emb + rerank 0.6B, ADAPTIVE** (skip when ≥2 independent arms agree on #1) | **0.935** | **0.852** | **0.824** | **147 / 535** | 468 / 544 |
+
+Targets (prompt): p50 ≤ 300 ms, p95 ≤ 800 ms → **met by ADAPTIVE** on the realistic mix (exact lookups dominate real usage per my transcripts). Open-ended search questions that do get reranked have a p50 of ~470 ms, which is acceptable for an agent (a model turn costs seconds).
+
+**Batched-rerank patch (oMLX O1): reverted.** It was 1.1–1.2× faster (compute-bound, not overhead-bound). On the 0.6B bf16 model, scores drifted up to 0.087 vs sequential (bf16 reduction order around near-ties) and the top-10 order changed on 18/40 queries. A small gain with unstable rankings fails the patch rule. The branch `brain/rerank-batch` is kept for the record; the live server never ran it.
+
+## Model decisions (LOCKED 2026-11-22)
+
+| Role | Model | Why |
+|---|---|---|
+| Embedder | **Qwen3-Embedding-4B 8bit, Matryoshka 1024** | Best in the full pipeline (nDCG 0.852 vs 0.842 8B / 0.831 0.6B); 87 ms query embed; 4.2 GB |
+| Reranker | **Qwen3-Reranker-0.6B bf16** (own conversion of the official checkpoint), 800 chars, gate ≤ 20, adaptive | Ties zerank-2, within 0.017 of the 4B at 1/7 the latency; recipe verified vs transformers (EVAL checks) |
+| Extraction LLM | pending: Hindsight-pipeline bake-off (Qwen3.5-9B / Gemma-4-12B / Qwen3-14B, ± TurboQuant KV) | |
+
+Pinned RAM ≈ 5.4 GB (embedder 4.2 + reranker 1.2); steady stack ≈ 8.7 GB (budget 12); peak with a 9–14B 4-bit LLM ≈ 14–17 GB (budget 18).

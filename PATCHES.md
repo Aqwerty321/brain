@@ -13,3 +13,9 @@ Refactors that are behaviour-neutral by construction say so and show the test th
 | G4 | `639b399` | `graphkv_core/scip_reader.py` + generated `scip_pb2` (scip.proto v0.10.0) + unit tests | Indexer-precise symbols and edges for the Postgres code layer, replacing regex/substring extraction. | stratakinesis: 8.4k symbols / 42k edges in 1.0 s; `Mesh.star` 5 true call sites vs 19 grep matches. Retrieval delta measured in Phase 4. | New files only; no upstream conflict surface. |
 
 Known upstream issue found (not yet patched): `compiler_diagnostics` does not parse TypeScript `tsc` output (`file:line:col - error TSxxxx`); pinned as-is by G2. Will be fixed as its own patch with a test.
+
+## omlx (jundot/omlx), base `main@8d2c9c62`
+
+| # | Commit | What | Why | Eval delta | Status |
+|---|---|---|---|---|---|
+| O1 | `261dfb76` (branch `brain/rerank-batch`) | Qwen3-Reranker: score all docs in one right-padded batch (shared-prefix KV tiled) | Reranking dominated `code_context` latency | 1.1–1.2× faster only (compute-bound); 0.6B bf16 scores drift ≤ 0.087, top-10 order changed on 18/40 queries | **Reverted** (patch rule: no meaningful gain + unstable rankings). Checkout is back on `main`; the branch is kept for the record |
