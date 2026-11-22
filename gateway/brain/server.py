@@ -22,8 +22,8 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from .code.search import CodeContext
 from .db import aconnect
-from .memory import Memory, bank_for
-from .models import Models, cfg
+from .memory import Memory
+from .models import Models
 from .transcript import extract_state, render_state
 
 log = logging.getLogger("brain.gateway")
@@ -359,9 +359,9 @@ async def ensure_repo(cwd: str | None) -> tuple[str | None, str | None]:
     if root is None:
         return await repo_for_path(cwd), None
     slug = await repo_for_path(str(root))
-    cfg = _brain_cfg()
+    bcfg = _brain_cfg()
     if slug is None:
-        if not cfg.get("auto_bootstrap", True) or any(fnmatch.fnmatch(str(root), os.path.expanduser(pat)) for pat in cfg.get("bootstrap_exclude", [])):
+        if not bcfg.get("auto_bootstrap", True) or any(fnmatch.fnmatch(str(root), os.path.expanduser(pat)) for pat in bcfg.get("bootstrap_exclude", [])):
             return None, None
         slug = repo_slug(root)
         if slug not in BOOTSTRAPS or BOOTSTRAPS[slug].done():

@@ -11,7 +11,6 @@ import json
 import logging
 import re
 from collections import defaultdict
-from pathlib import Path
 
 from .db import connect
 from .learning import reinforce
