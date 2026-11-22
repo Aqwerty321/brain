@@ -89,6 +89,7 @@ def main() -> None:
     ap.add_argument("--rerank-chars", type=int, default=800)
     ap.add_argument("--rerank-weights", default="0.7")
     ap.add_argument("--dense-weight", default="0.5")
+    ap.add_argument("--gate", default="0.95,15,20")
     a = ap.parse_args()
     original = MODELS_JSON.read_text()
     results = []
@@ -99,8 +100,8 @@ def main() -> None:
             for w in a.rerank_weights.split(","):
                 os.environ["BRAIN_CODE_ARMS"] = f"bm25:0.5,symbol:0.5,dense:{a.dense_weight}"
                 os.environ["BRAIN_CODE_RERANK"] = w
-                os.environ["BRAIN_CODE_GATE"] = "0.95,15,20"
-                r = run(f"{emb}@{a.dims} + {a.reranker} (w={w}, {a.rerank_chars} chars)")
+                os.environ["BRAIN_CODE_GATE"] = a.gate
+                r = run(f"{emb}@{a.dims} + {a.reranker} (w={w}, {a.rerank_chars} chars, gate {a.gate})")
                 r["vectors_matched"] = f"{matched}/{total}"
                 results.append(r)
                 print(json.dumps(r), flush=True)

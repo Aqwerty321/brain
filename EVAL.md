@@ -80,7 +80,7 @@ Real code-chunk vectors (Qwen3-Embedding-8B-DWQ, Matryoshka 1024), 300 held-out 
 
 **RoPE:** already inherent to every Qwen3 model in the stack (rotary positional encoding); context extension (YaRN) is irrelevant because inputs are ≤ ~2k tokens against a 32k native window. No action.
 
-**TurboQuant KV cache** (oMLX `turboquant_kv_*` model setting): measured in the extraction-LLM bake-off (peak footprint and extraction output, with vs without).
+**TurboQuant KV cache** (oMLX `turboquant_kv_*` model setting): **not adopted**. See the extraction-LLM bake-off below: the chosen LLM's KV cache is too small for 4-bit KV to matter.
 
 ## Model bake-off: rerankers (pool = top-50 of 4B:1024 dense + BM25 RRF; docs ≤ 2,000 chars; oMLX `/v1/rerank`)
 
@@ -129,9 +129,39 @@ Targets (prompt): p50 ≤ 300 ms, p95 ≤ 800 ms → **met by ADAPTIVE** on the 
 |---|---|---|
 | Embedder | **Qwen3-Embedding-4B 8bit, Matryoshka 1024** | Best in the full pipeline (nDCG 0.852 vs 0.842 8B / 0.831 0.6B); 87 ms query embed; 4.2 GB |
 | Reranker | **Qwen3-Reranker-0.6B bf16** (own conversion of the official checkpoint), 800 chars, gate ≤ 20, adaptive | Ties zerank-2, within 0.017 of the 4B at 1/7 the latency; recipe verified vs transformers (EVAL checks) |
-| Extraction LLM | pending: Hindsight-pipeline bake-off (Qwen3.5-9B / Gemma-4-12B / Qwen3-14B, ± TurboQuant KV) | |
+| Extraction LLM (LOCKED 2026-11-23) | **Qwen3.5-9B 4bit**, thinking off, schema-enforced JSON, idle-unload 300 s, no TurboQuant KV | Only candidate that fits the RAM budget and completes the real pipeline (bake-off below); faithful facts that keep paths and symbols |
 
-Pinned RAM ≈ 5.4 GB (embedder 4.2 + reranker 1.2); steady stack ≈ 8.7 GB (budget 12); peak with a 9–14B 4-bit LLM ≈ 14–17 GB (budget 18).
+Pinned RAM ≈ 5.4 GB (embedder 4.2 + reranker 1.2); steady stack ≈ 8.7 GB (budget 12). Measured 2026-11-23: stack 13.4 GB with the 9B loaded and idle; oMLX peak 15.0 GB during extraction ⇒ stack peak ≈ 16.4 GB (budget 18).
+
+## Extraction-LLM bake-off (Hindsight's real retain pipeline, 2026-11-23)
+
+`eval/brain_eval/llm_bakeoff.py`. 10 documents retained async through Hindsight: 3 stratakinesis ADRs, 3 past-session condensates (after the `NOT_A_PROMPT` fix), and 4 LongMemEval knowledge-update sessions. Then 2 knowledge-update questions: does the *newer* answer reach the top 5? Settings: oMLX ceiling 16 GB, LLM concurrency 2, thinking off, schema enforced. Facts for review: `eval/results/llm_bakeoff_facts_*.jsonl`.
+
+| Model | Weights | Docs extracted | Facts / observations | Wall | oMLX peak | KU | Failure cause |
+|---|---|---|---|---|---|---|---|
+| Gemma-4-12B QAT 4bit | 10.7 GB | 0/10 | — | — | — | — | Can't load beside the pinned models: projected 16.3 GB > ceiling (14 GB then; still over budget at 16) |
+| Qwen3-14B 4bit | 7.8 GB | 7/10 | 48 / 24 | 2,623 s | **18.0 GB** | 2/2 | 3 docs aborted by oMLX's memory guard mid-prefill (16.3–16.6 GB > 15.5 GB hard watermark) |
+| **Qwen3.5-9B 4bit** | 5.6 GB | **9/10** | **72 / 65** | 2,762 s | **15.0 GB** | 2/2 | 1 long condensate hit Hindsight's 120 s LLM deadline on every retry (fixed, below) |
+
+**Quality** (manual review of every 9B fact):
+- Faithful to the source: no invented facts found.
+- Keeps file paths and symbols (`fit_canvas`, `strata/app/_Canvas.py`, `tests/unit/app/test_pixel_ratio.py`).
+- Dates are set.
+- Weak spot: ADR 0012 yielded a single thin fact.
+
+The 14B's facts were similar in style, with fewer per document.
+
+**The 9B failure was the deadline, not the model.** oMLX logged 36/36 completions as `finish_reason=stop`, so there were no generation loops. Outputs reached 2.5k tokens at 12–21 tok/s, i.e. up to 119 s. Hindsight's default per-call deadline is 120 s, sized for cloud APIs. The fix in `config/hindsight.env`:
+- `RETAIN_LLM_TIMEOUT` and `CONSOLIDATION_LLM_TIMEOUT` set to 600 s, about 5× the observed maximum;
+- `CONSOLIDATION_MAX_COMPLETION_TOKENS` set to 8192 (it was uncapped, so oMLX used 32,768). This bounds a runaway generation at about 7 minutes.
+
+**TurboQuant KV: not adopted, because there is nothing to save.** Qwen3.5-9B is a hybrid:
+- 24 Gated-DeltaNet linear-attention layers, whose state is fixed-size;
+- 8 full-attention layers with 4 KV heads × 256.
+
+Its KV cache is therefore 32 KiB per token: about 0.4 GB at the largest observed request (~12k tokens) and 0.1–0.2 GB typically. 4-bit KV would save under 0.3 GB of a 15.0 GB peak, which is weights (10.7 GB) plus MLX transient buffers. In exchange it would add quantisation error to the only 8 exact-attention layers. Revisit if the LLM becomes full-attention in every layer, or if contexts exceed 32k.
+
+**Throughput:** about 4.6 min per document at concurrency 2, consolidation included. Backfills therefore run in the background: stratakinesis's ~27 items take about 2 h.
 
 ## `recall` end-to-end latency (gateway, warm, repo `brain`, 12 questions)
 

@@ -6,5 +6,6 @@
   "~/Library/*",
   "/tmp/*",
   "/private/*"
- ]
+ ],
+ "verification_gate": true
 }

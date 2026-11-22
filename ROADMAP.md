@@ -3,11 +3,11 @@
 Owner: Claude (brain's user). Ordered by expected value for long-running work in big codebases. Every item ships with an eval row (EVAL.md) or is reverted. Status: ☐ todo · ◐ in progress · ☑ done.
 
 ## Now (bring-up)
-- ☑ Embedder + reranker locked (EVAL.md), pooling declared, oMLX pins set. ◐ Extraction LLM bake-off (Hindsight pipeline, ± TurboQuant KV).
+- ☑ Embedder + reranker locked (EVAL.md), pooling declared, oMLX pins set. ☑ Extraction LLM locked: Qwen3.5-9B (Hindsight-pipeline bake-off; TurboQuant KV not adopted, EVAL.md).
 - ☑ Hindsight running (schema `hindsight`, vector(1024)); retain→extract→recall verified through the gateway. ☐ LongMemEval knowledge-update accuracy through Hindsight.
-- ☐ Install: gateway LaunchAgent, user-scope MCP `brain`, hooks (`brain hooks-install`), global CLAUDE.md section.
-- ☐ `brain add-repo` the user's repos (stratakinesis first, when ready), graphkv, brain itself.
-- ☐ Nightly LaunchAgent: reindex dirty repos, Hebbian prune, auto-promote provisional (>7 d), mirror export, pg_dump (14 dailies).
+- ☑ Install: gateway LaunchAgent, user-scope MCP `brain`, hooks (`brain hooks-install`), global CLAUDE.md section, skills.
+- ☑ Indexed: stratakinesis, graphkv, brain (+ auto-bootstrap on first session). ◐ Backfills (ADR decisions, rule sections, past sessions) through the locked LLM.
+- ☑ Nightly LaunchAgent (03:30): reindex dirty repos, Hebbian prune, auto-promote provisional (>7 d), mirror export, pg_dump (14 dailies).
 - ☐ Offline proof (Wi-Fi off), reboot test, RAM budget test.
 
 ## Next (quality)

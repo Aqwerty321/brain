@@ -535,12 +535,25 @@ async def hook_post_tool(data: dict) -> Response:
     resp = data.get("tool_response")
     cwd = data.get("cwd")
     try:
-        from .taint import taint_source
-        src = taint_source(tool, inp)
-        if src and data.get("session_id"):
+        from .taint import BROWSER_PANE, taint_source, taint_step
+        sid = data.get("session_id")
+        if sid and BROWSER_PANE.match(tool):
+            # origin-aware: the pane's trust depends on every page it opened this session (state in kv,
+            # so it survives a gateway restart mid-session)
+            async with await aconnect() as conn:
+                cur = await conn.execute("SELECT v FROM brain.kv WHERE k=%s", (f"browser.{sid}",))
+                row = await cur.fetchone()
+                state, src = taint_step(row[0] if row else None, tool, inp, cwd)
+                await conn.execute("INSERT INTO brain.kv (k, v) VALUES (%s, %s::jsonb) ON CONFLICT (k) DO UPDATE "
+                                   "SET v=EXCLUDED.v, updated_at=now()", (f"browser.{sid}", json.dumps(state)))
+        else:
+            src = taint_source(tool, inp)
+        if src and sid:
             async with await aconnect() as conn:
                 await conn.execute("INSERT INTO brain.session_taint (session_id, source, detail) VALUES (%s,%s,%s)",
-                                   (data["session_id"], src, str(inp.get("url") or inp.get("query") or inp.get("command") or "")[:300]))
+                                   (sid, src, str(inp.get("url") or inp.get("query") or inp.get("command")
+                                               or [a.get("input", {}).get("url") for a in inp.get("actions") or []
+                                                   if isinstance(a, dict) and a.get("name") == "navigate"] or "")[:300]))
         repo = await repo_for_path(cwd)
         async with await aconnect() as conn:
             if tool in EDIT_TOOLS | {"Read"} and inp.get("file_path"):

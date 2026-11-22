@@ -1,14 +1,29 @@
 {
-  "locked": false,
+  "locked": true,
   "note": "Provisional until EVAL.md 'Model decisions' locks them. Changing embedder/dims after data exists needs reembed (code: brain rebuild; memory: hindsight-admin reembed).",
   "omlx": "http://127.0.0.1:8000",
-  "embedder": {"model": "qwen3-embed-4b-8bit", "dims": 1024,
-               "query_format": "Instruct: {instruction}\nQuery: {query}"},
-  "reranker": {"model": "qwen3-rerank-4b-8bit", "max_chars": 2000, "top_n": 50},
+  "embedder": {
+    "model": "qwen3-embed-4b-8bit",
+    "dims": 1024,
+    "query_format": "Instruct: {instruction}\nQuery: {query}"
+  },
+  "reranker": {
+    "model": "qwen3-rerank-0.6b-bf16",
+    "max_chars": 800,
+    "top_n": 50
+  },
   "instructions": {
     "code_query": "Given a question about a codebase, retrieve the code that answers it",
     "memory_query": "Given a question about past work, retrieve the memories (facts, decisions, preferences, observations) that answer it",
     "rerank": "Judge whether the candidate (code, memory or document excerpt) directly helps answer the question or carry out the task; prefer decisions, constraints and the code where the behaviour is defined or handled over incidental mentions"
   },
-  "extraction_llm": {"model": "qwen3.5-9b-4bit", "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}}
+  "extraction_llm": {
+    "model": "qwen3.5-9b-4bit",
+    "extra_body": {
+      "chat_template_kwargs": {
+        "enable_thinking": false
+      }
+    }
+  },
+  "locked_at": "2026-11-23T02:01:40"
 }

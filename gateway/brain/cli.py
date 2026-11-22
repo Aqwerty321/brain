@@ -127,6 +127,12 @@ def _has_emb(conn) -> bool:
 def cmd_review(a) -> int:
     from .memory import Memory
 
+    if getattr(a, "retaint", False):
+        from .bootstrap import retaint
+        for r in retaint(dry_run=a.dry_run):
+            print(f"{r['document_id']}  {r.get('source') or ''}  {r['result']}")
+        return 0
+
     async def run():
         m = Memory()
         try:
@@ -347,6 +353,18 @@ for llm in {llms!r}:
     print(r.stdout.strip() or r.stderr.strip()[-800:])
     subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.brain.omlx"], capture_output=True)
     print("restarted oMLX (pinned models preload on start)")
+    # Hindsight reads hindsight.env only at start: restart it too, once oMLX answers again (it embeds on start-up)
+    import time
+    import httpx
+    for _ in range(180):
+        try:
+            if httpx.get("http://127.0.0.1:8000/v1/models", timeout=2).status_code < 500:
+                break
+        except httpx.HTTPError:
+            pass
+        time.sleep(1)
+    hs_r = subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.brain.hindsight"], capture_output=True)
+    print("restarted Hindsight (hindsight.env re-read)" if hs_r.returncode == 0 else "Hindsight not loaded: not restarted")
     return 0 if r.returncode == 0 else 1
 
 
@@ -359,6 +377,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("remove-repo"); s.add_argument("slug")
     s = sub.add_parser("reindex"); s.add_argument("slug")
     s = sub.add_parser("review"); s.add_argument("--approve", nargs="*"); s.add_argument("--reject", nargs="*")
+    s.add_argument("--retaint", action="store_true", help="re-check quarantined session memories against the current taint rules")
+    s.add_argument("--dry-run", action="store_true")
     s.add_argument("--approve-all-older-than", type=int)
     s = sub.add_parser("bootstrap", help="index + profile + backfill a repo (default: current directory)")
     s.add_argument("path", nargs="?", default=".")

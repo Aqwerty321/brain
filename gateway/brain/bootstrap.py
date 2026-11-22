@@ -14,6 +14,7 @@ Idempotent: a per-repo marker of backfilled sources prevents duplicates on re-ru
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import time
@@ -29,6 +30,19 @@ CLAUDE_PROJECTS = Path.home() / ".claude/projects"
 # than repo invariants). These files are NOT auto-loaded by Claude Code, so their rules are worth surfacing.
 RULE_FILES = ("AGENTS.md", "CONTRIBUTING.md", ".github/copilot-instructions.md", ".cursorrules", "docs/CONVENTIONS.md")
 RULE_LINE = re.compile(r"\b(must|never|always|do not|don't|avoid|required|forbidden|prefer|only)\b", re.I)
+# a section whose TITLE says it is normative keeps all its items (e.g. "Checks" is a bare command list)
+RULE_TITLE = re.compile(r"(?i)\b(invariants?|rules?|conventions?|checks?|guidelines?|constraints?|requirements?|"
+                        r"polic(y|ies)|commits?|branch(es|ing)?|code style|style guide|security|releas(e|ing)|"
+                        r"do(n't| not)|must|never|always)\b")
+# an item that opens with an imperative verb is a rule even without a modal ("Use Conventional Commits")
+IMPERATIVE = re.compile(r"(?i)^(use|keep|record|run|work|add|write|put|make|prefer|avoid|ensure|follow|name|mark|"
+                        r"document|leave|remove|call|check|place|pass|raise|store|stage|merge|rebase|squash|set|"
+                        r"treat|wrap|limit|validate|verify|guard|pin|bump|regenerate|update|commit|test|import|"
+                        r"read|start|stop|don't|do not|never|always|only)\b")
+SECTION_CHARS = 6000   # per rule section (2 Hindsight chunks)
+ADR_CHARS = 9000       # per ADR: decision subtree + rejected alternatives + consequences (3 chunks)
+ADR_SECTIONS = re.compile(r"(?i)^(decisions?|the decision|outcome|not chosen|alternatives?( considered)?|"
+                          r"rejected( alternatives| options)?|options considered|consequences)\b")
 DATE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 
 
@@ -55,6 +69,37 @@ def _read(p: Path, limit: int = 200_000) -> str:
         return ""
 
 
+SUBPROJECT_SKIP = {"vendor", "third_party", "external", "node_modules", "build", "dist", "examples", "docs"}
+
+
+def _python_profile(root: Path, d: Path, prof: dict, suffix: str = "") -> None:
+    """Commands/tooling from one pyproject.toml at `d` (the repo root or a sub-project)."""
+    cmds = prof["commands"]
+    try:
+        data = tomllib.loads(_read(d / "pyproject.toml"))
+    except tomllib.TOMLDecodeError:
+        data = {}
+    proj = data.get("project", {})
+    if proj.get("requires-python"):
+        prof["tooling"].append(f"python {proj['requires-python']}{suffix}")
+    bs = data.get("build-system", {}).get("build-backend")
+    if bs:
+        prof["tooling"].append(f"build backend {bs}{suffix}")
+    tool = data.get("tool", {})
+    venvs = [d / ".venv", root / ".venv", root / ".venvs" / d.name, root / ".venvs" / root.name]
+    venv = next((v for v in venvs if (v / "bin/python").exists()), None)
+    py = os.path.relpath(venv / "bin/python", d) if venv else "python"
+    cd = "" if d == root else f"cd {d.relative_to(root)} && "
+    if "pytest" in tool or (d / "tests").is_dir() or (d / "pytest.ini").exists():
+        cmds.setdefault("test" + suffix, f"{cd}{py} -m pytest -q")
+    if "ruff" in tool:
+        cmds.setdefault("lint" + suffix, f"{cd}{py} -m ruff check . && {py} -m ruff format --check .")
+    if "mypy" in tool:
+        cmds.setdefault("typecheck" + suffix, f"{cd}{py} -m mypy .")
+    for name in (proj.get("scripts") or {}):
+        prof["notes"].append(f"console script `{name}`")
+
+
 def repo_profile(root: Path, files: list[str] | None = None) -> dict:
     """Deterministic facts about how to work in this repo, from its own files."""
     from .code.indexer import CODE_EXT, discover_files, DEFAULT_EXCLUDE
@@ -62,28 +107,12 @@ def repo_profile(root: Path, files: list[str] | None = None) -> dict:
     langs = Counter(CODE_EXT.get(Path(f).suffix.lower()) for f in files if CODE_EXT.get(Path(f).suffix.lower()))
     prof: dict = {"languages": dict(langs.most_common(6)), "commands": {}, "tooling": [], "ci": [], "notes": []}
     cmds = prof["commands"]
-    py = root / "pyproject.toml"
-    if py.exists():
-        try:
-            data = tomllib.loads(_read(py))
-        except tomllib.TOMLDecodeError:
-            data = {}
-        proj = data.get("project", {})
-        if proj.get("requires-python"):
-            prof["tooling"].append(f"python {proj['requires-python']}")
-        bs = data.get("build-system", {}).get("build-backend")
-        if bs:
-            prof["tooling"].append(f"build backend {bs}")
-        tool = data.get("tool", {})
-        venv = ".venv/bin/python" if (root / ".venv/bin/python").exists() else "python"
-        if "pytest" in tool or (root / "tests").is_dir() or (root / "pytest.ini").exists():
-            cmds.setdefault("test", f"{venv} -m pytest -q")
-        if "ruff" in tool:
-            cmds.setdefault("lint", f"{venv} -m ruff check . && {venv} -m ruff format --check .")
-        if "mypy" in tool:
-            cmds.setdefault("typecheck", f"{venv} -m mypy .")
-        for name in (proj.get("scripts") or {}):
-            prof["notes"].append(f"console script `{name}`")
+    # Python: the root project, else up to 3 sub-projects one level down (e.g. brain's gateway/), each with
+    # its commands run from the repo root (`cd sub && …`) and its own venv when one can be found
+    py_dirs = [root] if (root / "pyproject.toml").exists() else [
+        p.parent for p in sorted(root.glob("*/pyproject.toml")) if p.parent.name not in SUBPROJECT_SKIP][:3]
+    for i, d in enumerate(py_dirs):
+        _python_profile(root, d, prof, suffix="" if i == 0 else f" ({d.name})")
     pkg = root / "package.json"
     if pkg.exists():
         try:
@@ -132,20 +161,33 @@ def render_profile(slug: str, prof: dict) -> str:
 
 
 # --------------------------------------------------------------------------- backfill sources
-def adr_decisions(slug: str) -> list[dict]:
-    """Decision (+ status) sections of ADR-like docs already in the docs layer, dated from the ADR."""
+def adr_decisions(slug: str, root: Path | None = None) -> list[dict]:
+    """ADR-like docs already in the docs layer -> one `decision` memory each, dated from the ADR.
+
+    Body = the Decision section WITH its subtree (ADRs often put the substance in `### D1…Dn` children,
+    which the docs layer stores as separate nodes), then rejected alternatives and consequences, so a
+    future session knows both what was chosen and what was ruled out. Falls back to the ADR head."""
     out = []
     with connect() as conn:
         docs = conn.execute(
             "SELECT id, rel_path, title FROM docs.documents WHERE repo=%s AND valid_to IS NULL AND "
             "(rel_path ~* '(^|/)(adr|adrs|decisions?)/' OR title ~* '^ADR[ -]?[0-9]')", (slug,)).fetchall()
         for doc_id, rel, title in docs:
-            nodes = conn.execute("SELECT title, text FROM docs.nodes WHERE doc_id=%s ORDER BY start_line", (doc_id,)).fetchall()
-            head = nodes[0][1] if nodes else ""
+            nodes = conn.execute("SELECT level, title, text, start_line, COALESCE(subtree_end, end_line) "
+                                 "FROM docs.nodes WHERE doc_id=%s ORDER BY start_line", (doc_id,)).fetchall()
+            head = nodes[0][2] if nodes else ""
             status = re.search(r"\*\*Status:?\*\*:?\s*(.+)", head) or re.search(r"(?im)^status:?\s*(.+)$", head)
-            date = DATE.search(status.group(1)) if status else DATE.search(head)
-            dec = [t for nt, t in nodes if re.match(r"(?i)^(decision|decisions|the decision|outcome)\b", nt)]
-            body = (dec[0] if dec else head)[:3000]
+            # the status line's date, else any date in the head (`**Date:** …`), else the file's first commit
+            date = (status and DATE.search(status.group(1))) or DATE.search(head) or (root and _first_commit_date(root, rel))
+            taken: set[int] = set()
+            parts: list[str] = []
+            for lvl, nt, _text, start, sub_end in nodes:
+                if lvl > 1 and ADR_SECTIONS.match(nt or "") and start not in taken:
+                    for _l2, _t2, x2, s2, _e2 in nodes:
+                        if start <= s2 <= sub_end and s2 not in taken:
+                            taken.add(s2)
+                            parts.append(x2.strip())
+            body = _cap("\n\n".join(p for p in parts if p) or head, ADR_CHARS)
             superseded = bool(status and re.search(r"(?i)supersed|deprecat|rejected", status.group(1)))
             out.append({"source": f"backfill:adr:{rel}", "kind": "decision",
                         "content": f"{title} ({rel}){' [STATUS: ' + status.group(1).strip()[:120] + ']' if status else ''}\n{body}",
@@ -153,7 +195,105 @@ def adr_decisions(slug: str) -> list[dict]:
     return out
 
 
+def _first_commit_date(root: Path, rel: str):
+    """Date the file was added to git (an ADR's acceptance proxy when the ADR states none) as a DATE match."""
+    try:
+        out = subprocess.run(["git", "-C", str(root), "log", "--diff-filter=A", "--follow", "--format=%aI", "--", rel],
+                             capture_output=True, text=True, timeout=20).stdout.strip().splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return DATE.search(out[-1]) if out else None
+
+
+def _cap(text: str, limit: int) -> str:
+    """Cut at the last paragraph/line boundary before `limit` (never mid-sentence when avoidable)."""
+    if len(text) <= limit:
+        return text
+    cut = max(text.rfind("\n\n", 0, limit), text.rfind("\n", 0, limit))
+    return text[: cut if cut > limit // 2 else limit].rstrip() + "\n[…]"
+
+
+_BULLET = re.compile(r"^\s{0,3}(?:[-*+]|\d+[.)])\s+")
+_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z`*(\[\"'])")
+
+
+def _plain(item: str) -> str:
+    item = _BULLET.sub("", item.strip())
+    return re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m.group(1) or m.group(2), item)
+
+
+def md_items(body: str) -> list[tuple[str, str]]:
+    """Logical items of a markdown section body, as (kind, text): whole bullets with their continuation
+    lines ("bullet"), table rows ("row"), fenced code blocks ("code"), and paragraph sentences ("sentence").
+    Line-based extraction cut multi-line rules mid-sentence; this keeps each rule whole."""
+    items: list[tuple[str, str]] = []
+    buf: list[str] = []
+    kind: str | None = None
+    in_code = False
+
+    def flush() -> None:
+        nonlocal buf, kind
+        if buf:
+            if kind == "code":
+                items.append(("code", "\n".join(buf)))
+            elif kind == "para":
+                text = " ".join(ln.strip() for ln in buf)
+                items.extend(("sentence", x) for x in _SENTENCE.split(text) if x.strip())
+            else:
+                items.append((kind or "para", " ".join(ln.strip() for ln in buf)))
+        buf, kind = [], None
+
+    for line in body.splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            if in_code:
+                buf.append(line)
+                in_code = False
+                flush()
+            else:
+                flush()
+                in_code, kind, buf = True, "code", [line]
+            continue
+        if in_code:
+            buf.append(line)
+        elif not line.strip():
+            flush()
+        elif _BULLET.match(line):
+            flush()
+            kind, buf = "bullet", [line]
+        elif line.lstrip().startswith("|"):
+            flush()
+            if not re.fullmatch(r"\s*\|?[\s:|-]+\|?\s*", line):   # drop |---|---| separators
+                items.append(("row", line.strip()))
+        else:
+            if kind is None:
+                kind = "para"
+            buf.append(line)      # paragraph line, or a (lazy) continuation of the current bullet
+    flush()
+    return items
+
+
+def _normative(kind: str, text: str) -> bool:
+    return bool(RULE_LINE.search(text) or (kind in ("bullet", "sentence") and IMPERATIVE.match(_plain(text))))
+
+
+def _row_rules(row: str) -> str | None:
+    """A descriptive table row (e.g. a Layout table) -> "<first cell>: <its normative sentences>", or None.
+    Keeps the invariant hidden in a long description ("`tick(frame)` is the only way to advance") without
+    importing the whole description as a rule."""
+    cells = [c.strip() for c in row.strip().strip("|").split("|")]
+    if len(cells) < 2:
+        return row if RULE_LINE.search(row) else None
+    rest = " ".join(c for c in cells[1:] if c)
+    kept = [x for x in _SENTENCE.split(rest) if RULE_LINE.search(x)]
+    return f"{cells[0]}: {' '.join(kept)}" if kept else None
+
+
 def rule_sections(root: Path) -> list[dict]:
+    """Normative sections of AGENTS.md / CONTRIBUTING.md / … -> one `constraint` memory per section.
+
+    A section titled like a rule list (Invariants, Conventions, Checks, Commits and branches, …) keeps all
+    its items; any other section keeps only its normative items (modal/imperative), and only when it has
+    at least two, so descriptive sections (a layout table, an intro) contribute just the rules hidden in them."""
     out = []
     for name in RULE_FILES:
         f = root / name
@@ -161,11 +301,31 @@ def rule_sections(root: Path) -> list[dict]:
             continue
         text = _read(f, 60_000)
         for sec in re.split(r"(?m)^(?=#{1,3}\s)", text):
-            rules = [l.strip() for l in sec.splitlines() if RULE_LINE.search(l) and len(l.strip()) > 20]
-            if len(rules) >= 2:
-                title = sec.splitlines()[0].lstrip("# ").strip() if sec.strip() else name
-                out.append({"source": f"backfill:rules:{name}#{title[:60]}", "kind": "constraint",
-                            "content": f"Repo rules from {name} › {title}:\n" + "\n".join(f"- {r.lstrip('-* ')}" for r in rules[:25])})
+            if not sec.strip():
+                continue
+            first, _, body = sec.partition("\n")
+            title = first.lstrip("# ").strip() if first.startswith("#") else name
+            if not first.startswith("#"):
+                body = sec
+            items = md_items(body)
+            if RULE_TITLE.search(title):
+                keep = [(k, t) for k, t in items if k != "row" or RULE_LINE.search(t)]
+            else:
+                keep = []
+                for k, t in items:
+                    if k == "row":
+                        r = _row_rules(t)
+                        if r:
+                            keep.append(("row", r))
+                    elif _normative(k, t):
+                        keep.append((k, t))
+                if len(keep) < 2:
+                    continue
+            if not keep:
+                continue
+            lines = [t if k == "code" else f"- {_plain(t)}" for k, t in keep]
+            out.append({"source": f"backfill:rules:{name}#{title[:60]}", "kind": "constraint",
+                        "content": _cap(f"Repo rules from {name} › {title}:\n" + "\n".join(lines), SECTION_CHARS)})
     return out
 
 
@@ -174,9 +334,10 @@ def transcript_dir(root: Path) -> Path:
 
 
 def transcript_taint(path: Path) -> list[str]:
-    """Untrusted sources a past session read (same rules as the live hooks)."""
-    from .taint import taint_source
+    """Untrusted sources a past session read (same rules and order-dependent state as the live hooks)."""
+    from .taint import taint_step
     found: set[str] = set()
+    state, cwd = None, None
     try:
         with open(path, errors="replace") as fh:
             for line in fh:
@@ -186,9 +347,11 @@ def transcript_taint(path: Path) -> list[str]:
                     e = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                for b in (e.get("message") or {}).get("content") or []:
+                cwd = e.get("cwd") or cwd
+                content = (e.get("message") or {}).get("content")
+                for b in content if isinstance(content, list) else []:
                     if isinstance(b, dict) and b.get("type") == "tool_use":
-                        src = taint_source(b.get("name", ""), b.get("input") or {})
+                        state, src = taint_step(state, b.get("name", ""), b.get("input") or {}, cwd)
                         if src:
                             found.add(src)
     except OSError:
@@ -196,18 +359,66 @@ def transcript_taint(path: Path) -> list[str]:
     return sorted(found)
 
 
+ACTIVE_SECONDS = 15 * 60
+
+
 def past_sessions(root: Path, max_sessions: int = 20) -> list[dict]:
+    """Condensates of this repo's past Claude Code sessions that brain has NOT already captured: sessions
+    with a SessionEnd event (or a memory bound to their id) are condensed by the worker, and a transcript
+    written to in the last 15 min is a live session whose SessionEnd will capture it whole."""
     from .redact import redact
     from .transcript import condense
     d = transcript_dir(root)
+    with connect() as conn:
+        captured = {r[0] for r in conn.execute(
+            "SELECT session_id FROM brain.events WHERE kind='session.ended' AND session_id IS NOT NULL "
+            "UNION SELECT session_id FROM brain.memory_docs WHERE session_id IS NOT NULL").fetchall()}
+    now = time.time()
+    files = [f for f in (d.glob("*.jsonl") if d.is_dir() else [])
+             if f.stem not in captured and now - f.stat().st_mtime > ACTIVE_SECONDS]
     out = []
-    for f in sorted(d.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)[-max_sessions:] if d.is_dir() else []:
+    for f in sorted(files, key=lambda p: p.stat().st_mtime)[-max_sessions:]:
         text, _ = redact(condense(str(f), 6000))
         if len(text) >= 400:
             ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(f.stat().st_mtime))
             out.append({"source": f"backfill:session:{f.stem[:12]}", "kind": "observation",
                         "content": "Past Claude Code session summary (conversation only):\n" + text, "timestamp": ts,
                         "taint": transcript_taint(f)})
+    return out
+
+
+def retaint(dry_run: bool = False) -> list[dict]:
+    """Re-check QUARANTINED past-session memories against the CURRENT taint rules (run after a rule fix).
+    Now clean -> 'provisional' (never 'approved': approval stays the user's call); still tainted -> the taint
+    list is refreshed. Covers backfilled sessions (source backfill:session:<id prefix>) and live session
+    condensates (session_id); the transcript must still exist under ~/.claude/projects."""
+    out = []
+    with connect() as conn:
+        rows = conn.execute("SELECT m.document_id, m.source, m.session_id, m.taint, r.root FROM brain.memory_docs m "
+                            "LEFT JOIN code.repos r ON r.slug = m.repo WHERE m.status='quarantined' "
+                            "AND (m.source LIKE 'backfill:session:%%' OR m.session_id IS NOT NULL)").fetchall()
+        for doc_id, source, session_id, old, root in rows:
+            if session_id:
+                files = list(CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl"))
+            else:
+                prefix = source.split(":", 2)[2]
+                files = list(transcript_dir(Path(root)).glob(f"{prefix}*.jsonl")) if root else []
+            if len(files) != 1:
+                out.append({"document_id": doc_id, "result": "transcript not found: left quarantined"})
+                continue
+            new = transcript_taint(files[0])
+            if new == sorted(old or []):
+                result = "unchanged"
+            elif new:
+                result = f"still tainted: {', '.join(new)}"
+                if not dry_run:
+                    conn.execute("UPDATE brain.memory_docs SET taint=%s WHERE document_id=%s", (new, doc_id))
+            else:
+                result = "clean under current rules -> provisional"
+                if not dry_run:
+                    conn.execute("UPDATE brain.memory_docs SET status='provisional', taint='{}', decided_at=now(), "
+                                 "decided_by='retaint' WHERE document_id=%s AND status='quarantined'", (doc_id,))
+            out.append({"document_id": doc_id, "source": source, "was": old, "now": new, "result": result})
     return out
 
 
@@ -227,7 +438,7 @@ def bootstrap(path: Path, slug: str | None = None, backfill: bool = True, verbos
     prof = repo_profile(root, discover_files(root, DEFAULT_EXCLUDE))
     plan: list[dict] = [{"source": "backfill:profile", "kind": "fact", "content": render_profile(slug, prof)}]
     if backfill:
-        plan += adr_decisions(slug) + rule_sections(root) + past_sessions(root)
+        plan += adr_decisions(slug, root) + rule_sections(root) + past_sessions(root)
     if dry_run:
         out = {"repo": slug, "profile": render_profile(slug, prof),
                "plan": [{"kind": i["kind"], "source": i["source"], "timestamp": i.get("timestamp"),

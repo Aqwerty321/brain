@@ -141,15 +141,30 @@ def retain_backfill(item: dict, repo: str | None) -> bool:
     import asyncio as _aio
     from .memory import Memory
 
+    from .redact import redact
+
     async def go():
         m = Memory()
         try:
             if not await m.healthy():
                 raise RuntimeError("hindsight unavailable")
-            return await m.retain(item["content"], kind=item["kind"], scope="repo" if repo else "global", repo=repo,
-                                  source=item["source"][:120], context=item["source"].split(":")[1] if ":" in item["source"] else None,
-                                  timestamp=item.get("timestamp"), initial_status="superseded" if item.get("superseded") else None,
-                                  taint=item.get("taint"))
+            # the profile is re-derived on every bootstrap: identical -> nothing to do; changed -> the new one
+            # supersedes the old (otherwise each re-run would stack another live copy of the repo's commands)
+            prior: list[str] = []
+            if item["source"] == "backfill:profile":
+                with connect() as conn:
+                    rows = conn.execute("SELECT document_id, content FROM brain.memory_docs WHERE repo IS NOT DISTINCT FROM %s "
+                                        "AND source='backfill:profile' AND status IN ('provisional','approved')", (repo,)).fetchall()
+                if any(c == redact(item["content"])[0] for _, c in rows):
+                    return {"stored": True, "skipped": "profile unchanged"}
+                prior = [d for d, _ in rows]
+            res = await m.retain(item["content"], kind=item["kind"], scope="repo" if repo else "global", repo=repo,
+                                 source=item["source"][:120], context=item["source"].split(":")[1] if ":" in item["source"] else None,
+                                 timestamp=item.get("timestamp"), initial_status="superseded" if item.get("superseded") else None,
+                                 taint=item.get("taint"))
+            if prior and res.get("stored") and res.get("document_id"):
+                await m.supersede(prior, res["document_id"], by="bootstrap")
+            return res
         finally:
             await m.close()
     return bool(_aio.run(go()).get("stored"))
