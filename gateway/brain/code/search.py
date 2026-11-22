@@ -21,6 +21,7 @@ from graphkv_core.proof import attach_candidate_proof
 from graphkv_core.traces import stack_trace_targets
 
 from ..db import connect
+from .arms import arm_weights, get_arm
 from .bm25 import BM25Index
 from .indexer import bm25_path, sha256_text
 
@@ -308,21 +309,31 @@ class CodeContext:
                 if why not in h.why and r < 20:
                     h.why.append(why)
 
-        idx = bm25(self.slug)
-        if idx is not None:
-            chunk_ids = [int(cid) for cid, _ in idx.search(query, 100)]
-            if chunk_ids:
-                rows = conn.execute("SELECT id, symbol_key FROM code.chunks WHERE id = ANY(%s)", (chunk_ids,)).fetchall()
-                by_id = dict(rows)
-                seen, keys = set(), []
-                for cid in chunk_ids:
-                    key = by_id.get(cid)
-                    if key and key not in seen:
-                        seen.add(key)
-                        keys.append(key)
-                add(keys, 0.5, "bm25")
-        for ident in identifiers(query)[:3]:
-            add([r[0] for r in self.find_symbols(conn, ident, limit=10)], 0.5, "symbol")
+        weights = arm_weights()
+
+        def chunk_keys(chunk_ids: list[int]) -> list[str]:
+            if not chunk_ids:
+                return []
+            by_id = dict(conn.execute("SELECT id, symbol_key FROM code.chunks WHERE id = ANY(%s)", (chunk_ids,)).fetchall())
+            seen, keys = set(), []
+            for cid in chunk_ids:
+                key = by_id.get(cid)
+                if key and key not in seen:
+                    seen.add(key)
+                    keys.append(key)
+            return keys
+
+        if weights.get("bm25"):
+            idx = bm25(self.slug)
+            if idx is not None:
+                add(chunk_keys([int(cid) for cid, _ in idx.search(query, 100)]), weights["bm25"], "bm25")
+        for name in ("bm25s", "chargram"):
+            if weights.get(name):
+                arm = get_arm(name, self.slug)
+                add(chunk_keys([int(cid) for cid, _ in arm.search(query, 100)]), weights[name], name)
+        if weights.get("symbol"):
+            for ident in identifiers(query)[:3]:
+                add([r[0] for r in self.find_symbols(conn, ident, limit=10)], weights["symbol"], "symbol")
         return sorted(hits.values(), key=lambda h: -h.score)[:k]
 
     def _format_hits(self, conn, ranked: list[Hit]) -> list[str]:

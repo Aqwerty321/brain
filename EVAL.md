@@ -23,3 +23,9 @@ Query types (code): `locate` (LLM, no identifiers), `handled` (LLM, "where is �
 | Date | Version | recall@10 | nDCG@10 | MRR | recall@50 | locate r@10 | handled r@10 | callers r@10 | symbol r@10 | p50 / p95 ms |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 2026-11-22 | v0: intent routing + exact symbol path (SCIP) + sparse BM25, RRF; no embeddings, no rerank | 0.843 | 0.725 | 0.691 | 0.961 | 0.885 | 0.568 | 0.971 | 1.000 | 7.3 / 10.6 |
+| 2026-11-22 | ablation: bm25s library (Lucene, k1 1.2) instead of own BM25 | 0.850 | 0.727 | 0.691 | — | 0.885 | 0.595 | — | — | 10.7 / 13.9 |
+| 2026-11-22 | ablation: v0 + TF-IDF char_wb 3–5-grams arm (w 0.3) | 0.843 | 0.729 | 0.695 | — | 0.853 | 0.622 | — | — | 17.2 / 23.0 |
+| 2026-11-22 | ablation: v0 + char-gram (w 0.5) | 0.837 | 0.721 | 0.687 | — | 0.853 | 0.595 | — | — | 19.9 / 23.3 |
+| 2026-11-22 | ablation: bm25s + char-gram (w 0.3) | 0.843 | 0.730 | 0.697 | — | 0.853 | 0.622 | — | — | 23.2 / 29.3 |
+
+Verdict (2026-11-22): bm25s and char-gram TF-IDF (ideas from CRE-Knowledge-Engine) are within noise on this set (±1–2 of 153 queries); char-grams trade +2 `handled` for −2 `locate` at 2.3× latency. Default stays own BM25 + symbol; both arms kept behind `BRAIN_CODE_ARMS` for re-test on real-usage evals.
