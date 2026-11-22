@@ -36,3 +36,21 @@ Aliases: no effect on the synthetic set (its questions use no abbreviations): of
 PPR: raises recall@10 (+0.026 at w 0.35, `handled` +0.08) but lowers MRR (graph neighbours outrank the direct hit). Kept off until re-tested *under the reranker*, where only pool recall matters.
 
 Verdict (2026-11-22): bm25s and char-gram TF-IDF (ideas from CRE-Knowledge-Engine) are within noise on this set (±1–2 of 153 queries); char-grams trade +2 `handled` for −2 `locate` at 2.3× latency. Default stays own BM25 + symbol; both arms kept behind `BRAIN_CODE_ARMS` for re-test on real-usage evals.
+
+## Model bake-off: embedders on code (dense-only and dense+BM25 RRF), `code_stratakinesis` 153 q, 5,256 chunks
+
+Footprint = measured `phys_footprint` delta of oMLX when the model is loaded alone. Latency = single-query embed through oMLX (warm).
+
+| Embedder | dims | dense r@10 | dense nDCG@10 | dense MRR | hybrid r@10 | hybrid nDCG@10 | hybrid MRR | query p50/p95 ms | footprint GB |
+|---|---|---|---|---|---|---|---|---|---|
+| BM25 alone (reference) | — | 0.762 | 0.568 | 0.512 | — | — | — | <1 | — |
+| Qwen3-Embedding-0.6B 8bit | 1024 | 0.700 | 0.595 | 0.586 | 0.750 | 0.629 | 0.615 | 19 / 22 | 0.77 |
+| Qwen3-Embedding-0.6B 8bit | 512 | 0.699 | 0.590 | 0.579 | 0.759 | 0.627 | 0.605 | 19 / 22 | 0.77 |
+| Qwen3-Embedding-4B 8bit (majentik) | 2560 | 0.742 | 0.589 | 0.563 | 0.795 | 0.664 | 0.644 | 87 / 90 | 4.20 |
+| Qwen3-Embedding-4B 8bit | 1024 | 0.733 | 0.572 | 0.540 | 0.793 | 0.655 | 0.633 | 87 / 90 | 4.20 |
+| Qwen3-Embedding-4B 8bit | 512 | 0.713 | 0.565 | 0.540 | 0.786 | 0.642 | 0.622 | 87 / 90 | 4.20 |
+| **Qwen3-Embedding-8B 4bit-DWQ** | 4096 | **0.777** | **0.633** | **0.611** | **0.798** | **0.676** | **0.655** | 138 / 149 | 4.25 |
+| Qwen3-Embedding-8B 4bit-DWQ | 1024 | 0.785 | 0.625 | 0.596 | 0.797 | 0.667 | 0.643 | 138 / 149 | 4.25 |
+| Qwen3-Embedding-8B 4bit-DWQ | 512 | 0.774 | 0.608 | 0.578 | 0.797 | 0.659 | 0.632 | 138 / 149 | 4.25 |
+
+Reading: 8B-DWQ dominates 4B-8bit at equal RAM (+0.04 dense nDCG); Matryoshka 1024 loses ≤0.01 nDCG vs full dims (4× less storage). 0.6B is 5.5× cheaper in RAM and 7× faster but ~0.04–0.05 nDCG behind in fusion. Decision deferred to memory-set + reranker results and the RAM budget (only one 4-GB-class model fits next to the other components).
