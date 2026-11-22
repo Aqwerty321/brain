@@ -47,7 +47,8 @@ class Memory:
 
     # ------------------------------------------------------------------ write path
     async def retain(self, content: str, *, kind: str, scope: str, repo: str | None, source: str,
-                     session_id: str | None = None, context: str | None = None) -> dict:
+                     session_id: str | None = None, context: str | None = None, timestamp: str | None = None,
+                     initial_status: str | None = None) -> dict:
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {KINDS}")
         clean, found = redact(content)
@@ -58,7 +59,7 @@ class Memory:
         doc_id = f"brain-{uuid.uuid4().hex[:16]}"
         item = {
             "content": clean,
-            "timestamp": dt.datetime.now(dt.UTC).isoformat(),
+            "timestamp": timestamp or dt.datetime.now(dt.UTC).isoformat(),
             "context": context or kind,
             "document_id": doc_id,
             "tags": [f"kind:{kind}", f"src:{source}"],
@@ -66,7 +67,7 @@ class Memory:
         }
         r = await self.http.post(f"/v1/default/banks/{bank}/memories", json={"items": [item], "async": True})
         r.raise_for_status()
-        status = "approved" if source == "user" else "provisional"
+        status = initial_status or ("approved" if source == "user" else "provisional")
         async with await aconnect() as conn:
             await conn.execute(
                 """INSERT INTO brain.memory_docs (document_id, bank, repo, kind, source, status, content, redactions, session_id)

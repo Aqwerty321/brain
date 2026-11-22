@@ -1,1 +1,10 @@
-{"auto_promote_days": 7}
+{
+ "auto_promote_days": 7,
+ "auto_bootstrap": true,
+ "bootstrap_exclude": [
+  "~/Downloads/*",
+  "~/Library/*",
+  "/tmp/*",
+  "/private/*"
+ ]
+}

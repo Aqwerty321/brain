@@ -136,7 +136,26 @@ def retain_session(payload: dict, repo: str | None, session_id: str | None) -> b
     return bool(res.get("stored"))
 
 
-MAX_ATTEMPTS = {"session.ended": 40}  # ~20 min of retries at the 30 s poll (Hindsight may be restarting)
+def retain_backfill(item: dict, repo: str | None) -> bool:
+    """Retain one backfilled item (ADR decision, repo rules, profile, past session) as a provisional memory.
+    ADRs whose status says superseded/deprecated/rejected are stored as 'superseded' (kept, ranked low)."""
+    import asyncio as _aio
+    from .memory import Memory
+
+    async def go():
+        m = Memory()
+        try:
+            if not await m.healthy():
+                raise RuntimeError("hindsight unavailable")
+            return await m.retain(item["content"], kind=item["kind"], scope="repo" if repo else "global", repo=repo,
+                                  source=item["source"][:120], context=item["source"].split(":")[1] if ":" in item["source"] else None,
+                                  timestamp=item.get("timestamp"), initial_status="superseded" if item.get("superseded") else None)
+        finally:
+            await m.close()
+    return bool(_aio.run(go()).get("stored"))
+
+
+MAX_ATTEMPTS = {"session.ended": 40, "backfill.retain": 40}  # ~20 min of retries at the 30 s poll (Hindsight may be restarting)
 
 
 def process_events(conn) -> int:
@@ -147,6 +166,9 @@ def process_events(conn) -> int:
         try:
             if kind == "memory.retained":
                 link_memory_to_code(conn, payload.get("document_id"))
+            elif kind == "backfill.retain":
+                row = conn.execute("SELECT scope FROM brain.events WHERE id=%s", (eid,)).fetchone()
+                retain_backfill(payload, row[0])
             elif kind == "session.ended":
                 row = conn.execute("SELECT scope, session_id FROM brain.events WHERE id=%s", (eid,)).fetchone()
                 retain_session(payload, row[0], row[1])

@@ -207,6 +207,11 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("reindex"); s.add_argument("slug")
     s = sub.add_parser("review"); s.add_argument("--approve", nargs="*"); s.add_argument("--reject", nargs="*")
     s.add_argument("--approve-all-older-than", type=int)
+    s = sub.add_parser("bootstrap", help="index + profile + backfill a repo (default: current directory)")
+    s.add_argument("path", nargs="?", default=".")
+    s.add_argument("--slug")
+    s.add_argument("--dry-run", action="store_true", help="show the profile and backfill plan, change nothing")
+    s.add_argument("--no-backfill", action="store_true")
     sub.add_parser("mcp-install")
     s = sub.add_parser("hooks-install"); s.add_argument("--dry-run", action="store_true")
     sub.add_parser("backup", help="export the Markdown mirror (git) + pg_dump (14 dailies)")
@@ -222,6 +227,10 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "doctor":
         from . import doctor
         return doctor.run(verbose=True)
+    if a.cmd == "bootstrap":
+        from .bootstrap import bootstrap
+        bootstrap(Path(a.path).expanduser(), slug=a.slug, backfill=not a.no_backfill, dry_run=a.dry_run)
+        return 0
     if a.cmd == "eval":
         r = subprocess.run([sys.executable, "-m", "brain_eval.eval_code_context", "--label", a.label],
                            cwd=Path.home() / "brain/eval", capture_output=True, text=True)

@@ -205,18 +205,21 @@ mcp = MCPServer(name="brain", instructions=INSTRUCTIONS, lifespan=lifespan)
 
 
 @mcp.tool(structured_output=False)
-async def recall(query: str, scope: str = "auto", token_budget: int = 1500, ctx: Context = None) -> str:
-    """Retrieve relevant memories (decisions, constraints, preferences, facts) and code for a query.
-    scope: auto (repo + global when in a repo) | repo | global. token_budget caps the answer size."""
-    repo = header_repo(ctx)
+async def recall(query: str, scope: str = "auto", token_budget: int = 1500, repo: str | None = None, ctx: Context = None) -> str:
+    """Retrieve relevant memories (decisions, constraints, preferences, facts), code and docs for a query.
+    scope: auto (repo + global when in a repo) | repo | global. repo: the repo slug from the session-start
+    brief (defaults to the X-Brain-Repo header). token_budget caps the answer size."""
+    repo = repo or header_repo(ctx)
     return await fused_recall(query, scope, repo, max(200, min(token_budget, 6000)))
 
 
 @mcp.tool(structured_output=False)
-async def retain(content: str, kind: str = "fact", scope: str = "auto", source: str = "claude-code", ctx: Context = None) -> str:
+async def retain(content: str, kind: str = "fact", scope: str = "auto", source: str = "claude-code",
+                 repo: str | None = None, ctx: Context = None) -> str:
     """Store a memory. kind: fact | decision | preference | observation | constraint.
-    scope: auto (this repo if in one, else global) | repo | global. Secrets are redacted or refused."""
-    repo = header_repo(ctx)
+    scope: auto (this repo if in one, else global) | repo | global. repo: slug from the session-start brief.
+    Secrets are redacted or refused."""
+    repo = repo or header_repo(ctx)
     sc = "global" if scope == "global" else ("repo" if repo else "global")
     res = await STATE["memory"].retain(content, kind=kind, scope=sc, repo=repo, source=source if source in ("claude-code", "user") else "claude-code")
     if not res.get("stored"):
@@ -233,9 +236,9 @@ async def retain(content: str, kind: str = "fact", scope: str = "auto", source: 
 
 
 @mcp.tool(structured_output=False)
-async def reflect(question: str, scope: str = "auto", ctx: Context = None) -> str:
+async def reflect(question: str, scope: str = "auto", repo: str | None = None, ctx: Context = None) -> str:
     """Synthesized answer over the scoped memory banks (slower; uses the local LLM)."""
-    repo = header_repo(ctx)
+    repo = repo or header_repo(ctx)
     outs = []
     for b in banks(scope, repo):
         try:
@@ -307,11 +310,62 @@ def _ctx_out(event: str, text: str) -> Response:
     return JSONResponse({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}})
 
 
+BOOTSTRAPS: dict[str, asyncio.Task] = {}
+
+
+def _brain_cfg() -> dict:
+    p = Path.home() / "brain/config/brain.json"
+    try:
+        return json.loads(p.read_text())
+    except Exception:
+        return {}
+
+
+async def ensure_repo(cwd: str | None) -> tuple[str | None, str | None]:
+    """(slug, note). Registered repo -> maybe a background incremental reindex when HEAD moved.
+    Unknown git repo -> background bootstrap (index + docs + profile + backfill) unless excluded."""
+    import fnmatch
+    import subprocess
+    from .bootstrap import bootstrap, git_root
+    from .code.indexer import repo_slug
+    if not cwd:
+        return None, None
+    root = await asyncio.to_thread(git_root, Path(cwd))
+    if root is None:
+        return await repo_for_path(cwd), None
+    slug = await repo_for_path(str(root))
+    cfg = _brain_cfg()
+    if slug is None:
+        if not cfg.get("auto_bootstrap", True) or any(fnmatch.fnmatch(str(root), os.path.expanduser(pat)) for pat in cfg.get("bootstrap_exclude", [])):
+            return None, None
+        slug = repo_slug(root)
+        if slug not in BOOTSTRAPS or BOOTSTRAPS[slug].done():
+            BOOTSTRAPS[slug] = asyncio.create_task(asyncio.to_thread(bootstrap, root, slug, True, False))
+        return slug, (f"brain: first session in `{slug}` ({root}). Bootstrapping it in the background (code index, docs, "
+                      f"repo profile, backfill of ADR decisions / repo rules / past sessions). code_context works once indexing "
+                      f"finishes (usually < 1 min); pass repo='{slug}' to brain tools.")
+    head = (await asyncio.to_thread(subprocess.run, ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)).stdout.strip()
+    async with await aconnect() as conn:
+        cur = await conn.execute("SELECT head_commit FROM code.repos WHERE slug=%s", (slug,))
+        row = await cur.fetchone()
+    if row and head and row[0] != head and (slug not in BOOTSTRAPS or BOOTSTRAPS[slug].done()):
+        from .code.indexer import index_repo
+        BOOTSTRAPS[slug] = asyncio.create_task(asyncio.to_thread(index_repo, root, slug, None, False))
+        return slug, f"brain: `{slug}` moved to {head[:8]} since the last index; reindexing changed files in the background."
+    return slug, None
+
+
 async def hook_session_start(data: dict) -> Response:
     cwd = data.get("cwd")
-    repo = await repo_for_path(cwd)
     source = data.get("source") or "startup"
     parts: list[str] = []
+    try:
+        repo, note = await ensure_repo(cwd)
+    except Exception as e:  # never block a session start
+        log.warning("ensure_repo failed: %s", e)
+        repo, note = await repo_for_path(cwd), None
+    if note:
+        parts.append(note)
     async with await aconnect() as conn:
         if source in ("compact", "resume", "clear"):
             cur = await conn.execute(
@@ -327,10 +381,13 @@ async def hook_session_start(data: dict) -> Response:
             if row:
                 parts.append(f"(from the previous session in this repo, {str(row[1])[:16]})\n" + row[0][:2500])
         if repo:
-            cur = await conn.execute("SELECT indexed_at, head_commit FROM code.repos WHERE slug=%s", (repo,))
+            cur = await conn.execute("SELECT indexed_at, head_commit, settings->'profile'->'commands' FROM code.repos WHERE slug=%s", (repo,))
             r = await cur.fetchone()
             if r:
-                parts.append(f"brain: repo `{repo}` indexed {str(r[0])[:16]} @ {str(r[1] or '')[:8]}; use code_context for navigation.")
+                cmds = r[2] or {}
+                parts.append(f"brain: repo `{repo}` (pass repo='{repo}' to brain tools) indexed {str(r[0])[:16]} @ {str(r[1] or '')[:8]}. "
+                             "Use code_context for navigation."
+                             + ("\nrepo commands: " + "; ".join(f"{k}: `{v}`" for k, v in cmds.items()) if cmds else ""))
         cur = await conn.execute(
             "SELECT kind, left(content, 220) FROM brain.memory_docs WHERE status <> 'rejected' AND kind IN ('constraint','decision') "
             "AND (repo=%s OR bank='global') ORDER BY created_at DESC LIMIT 8", (repo,))
