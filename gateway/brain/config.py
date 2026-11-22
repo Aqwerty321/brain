@@ -13,6 +13,6 @@ SERVICES = {
     "gateway":  {"label": "com.brain.gateway", "port": 7777, "health": "http://127.0.0.1:7777/health", "proc": "brain.gateway", "planned": True},
 }
 
-BUDGET_STEADY_GB = 10.0
-BUDGET_PEAK_GB = 16.0
+BUDGET_STEADY_GB = 12.0  # raised 2026-11-22 by the user ("raise the cap a bit")
+BUDGET_PEAK_GB = 18.0  # user: "even 6GB free in total is completely fine at peak" (24 GB machine)
 OFFLINE_ENV = ["HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_HUB_DISABLE_TELEMETRY"]
