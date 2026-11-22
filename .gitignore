@@ -10,3 +10,5 @@ eval/data/raw/
 eval/results/*.jsonl
 omlx-base/
 bin/
+models-ref/
+config/secrets.env
