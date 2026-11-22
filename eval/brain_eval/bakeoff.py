@@ -16,7 +16,7 @@ from graphkv_core.scip_reader import read_graph
 
 from . import omlx
 from .bm25 import BM25
-from .code_corpus import build_chunks
+from brain.code.chunker import build_chunks
 from .memprobe import PeakSampler, footprint_gb, pid_on_port
 from .metrics import hit_at_k, mean, mrr, ndcg_at_k, percentile, recall_at_k
 

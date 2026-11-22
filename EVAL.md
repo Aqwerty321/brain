@@ -17,3 +17,9 @@ Query types (code): `locate` (LLM, no identifiers), `handled` (LLM, "where is �
 | Date | Change | Measurement | Result | Kept |
 |---|---|---|---|---|
 | 2026-11-22 | Embedding client sorts inputs globally by length before batching (oMLX only sorts within a request) | 640 real stratakinesis chunks, Qwen3-Embedding-0.6B-8bit, batch 32 | 33.4 s → 13.3 s (**2.5× faster**); vectors identical (max \|cos−1\| 2.4e-7) | yes (`brain_eval/omlx.py`, and the gateway's embed client) |
+
+## Code layer: `code_context` (real pipeline, `eval-stratakinesis` = frozen snapshot, 153 queries)
+
+| Date | Version | recall@10 | nDCG@10 | MRR | recall@50 | locate r@10 | handled r@10 | callers r@10 | symbol r@10 | p50 / p95 ms |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2026-11-22 | v0: intent routing + exact symbol path (SCIP) + sparse BM25, RRF; no embeddings, no rerank | 0.843 | 0.725 | 0.691 | 0.961 | 0.885 | 0.568 | 0.971 | 1.000 | 7.3 / 10.6 |

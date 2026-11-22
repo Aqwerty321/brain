@@ -18,7 +18,7 @@ from pathlib import Path
 
 from graphkv_core.scip_reader import read_graph
 
-from .code_corpus import qualified_name
+from brain.code.chunker import qualified_name
 from .omlx import chat_json
 
 SCHEMA = {"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"], "additionalProperties": False}

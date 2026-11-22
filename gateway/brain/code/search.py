@@ -1,0 +1,342 @@
+"""code_context: exact navigation first, fused search second, verified spans always.
+
+Intents (checked in order):
+  trace       stack trace / file:line in the query      -> graphkv_core.traces.stack_trace_targets
+  callers     "what calls X", "where is X used", ...      -> SCIP call/reference edges (MDEMG reverse_ref verbs)
+  definition  identifier-shaped query or "where is X defined"
+  search      everything else: BM25 + symbol-trigram (+ dense when available) fused with RRF
+
+Every returned span is re-read from disk and hashed (GraphKV evidence_id/range_sha256), so a stale
+index never silently hands out wrong code.
+"""
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+
+from graphkv_core.proof import attach_candidate_proof
+from graphkv_core.traces import stack_trace_targets
+
+from ..db import connect
+from .bm25 import BM25Index
+from .indexer import bm25_path, sha256_text
+
+TEST_PATH = re.compile(r"(^|/)(tests?|testing)/|(^|/)test_[^/]*\.py$|_test\.(py|go|ts|js)$|\.(spec|test)\.(ts|js)$")
+# MDEMG retrieval/reverse_ref.go verb families, extended
+CALLERS_RE = re.compile(
+    r"\b(what|who|which)\s+(calls|uses|invokes|references|depends on|imports|instantiates)\b|"
+    r"\b(callers?|usages?|uses|references|call sites?)\s+(of|to|for)\b|\bwhere\s+(is|are)\s+.+?\s+(used|called|referenced|invoked)\b",
+    re.I)
+DEFINITION_RE = re.compile(r"\b(where\s+(is|are)\s+.+?\s+defined|definition\s+of|defined)\b", re.I)
+IDENT = re.compile(r"`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)|\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[a-z0-9]+_[a-z0-9_]+|[A-Z][A-Z0-9_]{3,})\b")
+FILE_LINE = re.compile(r"([\w./-]+\.\w{1,5}):(\d+)")
+
+
+@dataclass
+class Hit:
+    key: str
+    score: float = 0.0
+    why: list[str] = field(default_factory=list)
+
+
+@lru_cache(maxsize=16)
+def _bm25(slug: str, mtime: float) -> BM25Index:  # mtime in the key -> reload after reindex
+    return BM25Index.load(bm25_path(slug))
+
+
+def bm25(slug: str) -> BM25Index | None:
+    p = bm25_path(slug).with_suffix(".npz")
+    return _bm25(slug, p.stat().st_mtime) if p.exists() else None
+
+
+def identifiers(query: str) -> list[str]:
+    out = []
+    for m in IDENT.finditer(query):
+        ident = next(g for g in m.groups() if g)
+        ident = ident.strip().rstrip("()").split("(")[0]
+        if ident and ident not in out:
+            out.append(ident)
+    return out
+
+
+def classify(query: str) -> str:
+    if FILE_LINE.search(query) or "Traceback" in query or re.search(r'File "[^"]+", line \d+', query):
+        return "trace"
+    if CALLERS_RE.search(query) and identifiers(query):
+        return "callers"
+    ids = identifiers(query)
+    if ids and (DEFINITION_RE.search(query) or len(query.split()) <= 3):
+        return "definition"
+    return "search"
+
+
+_DEF_START = re.compile(r"\s*(async\s+def|def|class)\s")
+
+
+def source_signature(lines: list[str], start: int, end: int) -> str | None:
+    """The exact def/class header from source (decorators skipped), up to the line ending in ':'."""
+    i = start - 1
+    while i < min(end, len(lines)) and not _DEF_START.match(lines[i]):
+        i += 1
+    if i >= min(end, len(lines)):
+        return None
+    parts = []
+    for j in range(i, min(i + 12, end, len(lines))):
+        parts.append(lines[j].strip())
+        if lines[j].rstrip().endswith(":"):
+            break
+    sig = re.sub(r"\s+", " ", " ".join(parts)).replace("( ", "(").replace(" )", ")").replace(",)", ")")
+    return sig[:300]
+
+
+class CodeContext:
+    def __init__(self, slug: str):
+        self.slug = slug
+        with connect() as conn:
+            row = conn.execute("SELECT root FROM code.repos WHERE slug=%s", (slug,)).fetchone()
+        if not row:
+            raise ValueError(f"unknown repo {slug!r}; index it with `brain add-repo`")
+        self.root = Path(row[0])
+
+    # ------------------------------------------------------------------ lookups
+    def find_symbols(self, conn, ident: str, limit: int = 5) -> list[tuple]:
+        """Exact qualname / name match first, then trigram on qualname. Production code before tests."""
+        last = ident.split(".")[-1]
+        rows = conn.execute(
+            """SELECT key, kind, qualname, path, start_line, end_line, signature, doc, body_sha256,
+                      CASE WHEN qualname = %(q)s OR (module || '.' || qualname) = %(q)s OR path || ':' || qualname = %(q)s THEN 0
+                           WHEN qualname ILIKE '%%.' || %(q)s OR qualname ILIKE %(q)s THEN 1
+                           WHEN name = %(n)s THEN 2 WHEN lower(name) = lower(%(n)s) THEN 3 ELSE 4 END AS rank
+               FROM code.symbols
+               WHERE repo=%(r)s AND valid_to IS NULL AND kind <> 'module'
+                 AND (lower(name) = lower(%(n)s) OR lower(qualname) = lower(%(q)s))
+               ORDER BY rank, (path ~ '(^|/)tests?/') , length(path) LIMIT %(l)s""",
+            {"r": self.slug, "q": ident, "n": last, "l": limit}).fetchall()
+        if rows:
+            return rows
+        return conn.execute(
+            """SELECT key, kind, qualname, path, start_line, end_line, signature, doc, body_sha256, 5
+               FROM code.symbols WHERE repo=%s AND valid_to IS NULL AND kind <> 'module'
+                 AND lower(qualname) %% lower(%s)
+               ORDER BY similarity(lower(qualname), lower(%s)) DESC LIMIT %s""",
+            (self.slug, ident, ident, limit)).fetchall()
+
+    def neighbours(self, conn, key: str, cap: int = 8) -> dict[str, list[tuple]]:
+        callers = conn.execute(
+            """SELECT coalesce(s.qualname, e.src), coalesce(s.path, substr(e.src, 6)), e.line, e.kind, e.src
+               FROM code.edges e LEFT JOIN code.symbols s ON s.repo=e.repo AND s.key=e.src AND s.valid_to IS NULL
+               WHERE e.repo=%s AND e.dst=%s AND e.kind IN ('calls','references','implements')
+               ORDER BY (coalesce(s.path, substr(e.src, 6)) ~ '(^|/)tests?/'), e.path, e.line""",
+            (self.slug, key)).fetchall()
+        callees = conn.execute(
+            """SELECT s.qualname, s.path, s.start_line, e.kind FROM code.edges e
+               JOIN code.symbols s ON s.repo=e.repo AND s.key=e.dst AND s.valid_to IS NULL
+               WHERE e.repo=%s AND e.src=%s AND e.kind IN ('calls','implements') ORDER BY e.line LIMIT %s""",
+            (self.slug, key, cap)).fetchall()
+        imported_in = sorted({c[1] for c in callers if str(c[0]).startswith("file:") and not TEST_PATH.search(c[1] or "")})
+        real = [c for c in callers if not str(c[0]).startswith("file:")]
+        prod = [c for c in real if not TEST_PATH.search(c[1] or "")]
+        tests = [c for c in callers if TEST_PATH.search(c[1] or "")]
+        return {"callers": prod, "tests": tests, "callees": callees, "imported_in": imported_in}
+
+    # ------------------------------------------------------------------ evidence
+    def evidence(self, path: str, start: int, end: int, symbol: str | None, indexed_sha: str | None) -> dict:
+        f = self.root / path
+        try:
+            lines = f.read_text(errors="replace").splitlines()
+        except OSError:
+            return {"status": "missing", "lines": []}
+        cand = attach_candidate_proof({"path": path, "line": start, "symbol": symbol,
+                                       "edit_range": {"start_line": start, "end_line": end, "kind": "symbol"}}, lines)
+        body = "\n".join(lines[start - 1 : end])
+        status = "fresh" if indexed_sha is None or sha256_text(body) == indexed_sha else "stale"
+        if status == "stale" and symbol:
+            # cheap relocation: the def/class line moved within the file
+            name = symbol.split(".")[-1]
+            for i, l in enumerate(lines, start=1):
+                if re.match(rf"\s*(async\s+def|def|class)\s+{re.escape(name)}\b", l):
+                    status = f"moved→{i}"
+                    break
+        return {"status": status, "evidence_id": cand["evidence_id"], "range_sha256": cand["range_sha256"], "lines": lines}
+
+    # ------------------------------------------------------------------ ranking (shared by eval)
+    def rank(self, query: str, k: int = 50) -> tuple[str, list[Hit]]:
+        intent = classify(query)
+        with connect() as conn:
+            if intent == "callers":
+                hits: list[Hit] = []
+                for ident in identifiers(query)[:2]:
+                    rows = self.find_symbols(conn, ident, limit=1)
+                    if rows:
+                        nb = self.neighbours(conn, rows[0][0], cap=50)
+                        hits += [Hit(c[4], 1.0, ["callers"]) for c in nb["callers"]]
+                if hits:
+                    return intent, hits[:k]
+                intent = "search"
+            if intent in ("definition", "trace"):
+                rows = []
+                for ident in identifiers(query)[:3]:
+                    rows += self.find_symbols(conn, ident, limit=5)
+                if rows:
+                    return intent, [Hit(r[0], 1.0, ["symbol"]) for r in rows][:k]
+                intent = "search"
+            return intent, self._search_hits(conn, query, k)
+
+    def _keys_for_qualnames(self, conn, qualnames: list[str]) -> list[str]:
+        rows = conn.execute("SELECT qualname, key FROM code.symbols WHERE repo=%s AND valid_to IS NULL AND qualname = ANY(%s)",
+                            (self.slug, qualnames)).fetchall()
+        m: dict[str, str] = {}
+        for q, kk in rows:
+            m.setdefault(q, kk)
+        return [m[q] for q in qualnames if q in m]
+
+    # ------------------------------------------------------------------ main entry
+    def query(self, query: str, budget_chars: int = 6000, k: int = 8) -> str:
+        t0 = time.perf_counter()
+        intent = classify(query)
+        out: list[str] = []
+        with connect() as conn:
+            if intent == "trace":
+                body = self._trace(conn, query, k)
+            elif intent == "callers":
+                body = self._callers(conn, query, k)
+            elif intent == "definition":
+                body = self._definition(conn, query, k)
+                if not body:
+                    intent, body = "search", self._search(conn, query, k)
+            else:
+                body = self._search(conn, query, k)
+        ms = (time.perf_counter() - t0) * 1000
+        out.append(f"code_context repo={self.slug} intent={intent} ({ms:.0f} ms)")
+        out.extend(body or ["(no results)"])
+        text = "\n".join(out)
+        if len(text) > budget_chars:
+            text = text[:budget_chars].rsplit("\n", 1)[0] + "\n… (truncated to budget; ask for a narrower query or a symbol)"
+        return text
+
+    # ------------------------------------------------------------------ intents
+    def _fmt_symbol(self, conn, row, n: int, snippet_lines: int, with_neighbours: bool = True) -> list[str]:
+        key, kind, qualname, path, start, end, sig, doc, body_sha = row[:9]
+        ev = self.evidence(path, start, end, qualname, body_sha)
+        sig = source_signature(ev.get("lines") or [], start, end) or sig
+        lines = [f"[{n}] {kind} {qualname}  {path}:{start}-{end}  ev:{ev.get('evidence_id', '-')} {ev['status']}"]
+        if sig:
+            lines.append(f"    {sig}")
+        if doc:
+            lines.append(f"    \"{doc[:240]}\"")
+        if with_neighbours:
+            nb = self.neighbours(conn, key)
+            if nb["callers"]:
+                lines.append(f"    callers ({len(nb['callers'])}): " + " · ".join(
+                    f"{c[0]} {c[1]}:{c[2]}" for c in nb["callers"][:6]) + (" …" if len(nb["callers"]) > 6 else ""))
+            if nb["imported_in"]:
+                lines.append(f"    imported in {len(nb['imported_in'])} files: " + " · ".join(nb["imported_in"][:4])
+                             + (" …" if len(nb["imported_in"]) > 4 else ""))
+            if nb["tests"]:
+                tfiles = sorted({c[1] for c in nb["tests"]})
+                lines.append(f"    tests ({len(nb['tests'])} refs in {len(tfiles)} files): " + " · ".join(tfiles[:4]))
+            if nb["callees"]:
+                lines.append("    calls: " + " · ".join(f"{c[0]}" for c in nb["callees"][:6]))
+        src = ev.get("lines") or []
+        if snippet_lines and src:
+            seg = src[start - 1 : min(end, start - 1 + snippet_lines)]
+            lines.extend(f"    {start + i:>5}| {l}" for i, l in enumerate(seg))
+            if end - start + 1 > snippet_lines:
+                lines.append(f"    …     ({end - start + 1 - snippet_lines} more lines)")
+        return lines
+
+    def _definition(self, conn, query: str, k: int) -> list[str]:
+        out: list[str] = []
+        n = 0
+        for ident in identifiers(query)[:3]:
+            for row in self.find_symbols(conn, ident, limit=3):
+                n += 1
+                out += self._fmt_symbol(conn, row, n, snippet_lines=25 if n == 1 else 0)
+                if n >= k:
+                    return out
+        return out
+
+    def _callers(self, conn, query: str, k: int) -> list[str]:
+        out: list[str] = []
+        for ident in identifiers(query)[:2]:
+            rows = self.find_symbols(conn, ident, limit=1)
+            if not rows:
+                continue
+            row = rows[0]
+            out += self._fmt_symbol(conn, row, 1, snippet_lines=0, with_neighbours=False)
+            nb = self.neighbours(conn, row[0], cap=50)
+            out.append(f"  callers ({len(nb['callers'])} production, {len(nb['tests'])} test refs"
+                       + (f", imported in {len(nb['imported_in'])} files" if nb["imported_in"] else "") + "):")
+            for c in nb["callers"][: k * 3]:
+                out.append(f"    {c[3]:<10} {c[0]}  {c[1]}:{c[2]}")
+            if nb["tests"]:
+                out.append("  tests: " + " · ".join(sorted({c[1] for c in nb["tests"]})[:8]))
+        return out
+
+    def _trace(self, conn, query: str, k: int) -> list[str]:
+        out: list[str] = []
+        targets = stack_trace_targets(self.root, query, k)
+        if not targets:
+            for path, line in FILE_LINE.findall(query)[:k]:
+                targets.append({"path": path, "line": int(line)})
+        for i, t in enumerate(targets[:k], start=1):
+            row = conn.execute(
+                """SELECT key, kind, qualname, path, start_line, end_line, signature, doc, body_sha256 FROM code.symbols
+                   WHERE repo=%s AND valid_to IS NULL AND path=%s AND start_line <= %s AND end_line >= %s
+                     AND kind IN ('function','method','class') ORDER BY end_line - start_line LIMIT 1""",
+                (self.slug, t["path"], t["line"], t["line"])).fetchone()
+            if row:
+                out += self._fmt_symbol(conn, row, i, snippet_lines=20)
+            else:
+                out.append(f"[{i}] {t['path']}:{t['line']} (no indexed symbol encloses this line)")
+        return out
+
+    def _search(self, conn, query: str, k: int) -> list[str]:
+        ranked = self._search_hits(conn, query, k)
+        return self._format_hits(conn, ranked)
+
+    def _search_hits(self, conn, query: str, k: int) -> list[Hit]:
+        hits: dict[str, Hit] = {}
+
+        def add(rank_list: list[str], weight: float, why: str):
+            for r, key in enumerate(rank_list):
+                h = hits.setdefault(key, Hit(key))
+                h.score += weight / (60 + r + 1)
+                if why not in h.why and r < 20:
+                    h.why.append(why)
+
+        idx = bm25(self.slug)
+        if idx is not None:
+            chunk_ids = [int(cid) for cid, _ in idx.search(query, 100)]
+            if chunk_ids:
+                rows = conn.execute("SELECT id, symbol_key FROM code.chunks WHERE id = ANY(%s)", (chunk_ids,)).fetchall()
+                by_id = dict(rows)
+                seen, keys = set(), []
+                for cid in chunk_ids:
+                    key = by_id.get(cid)
+                    if key and key not in seen:
+                        seen.add(key)
+                        keys.append(key)
+                add(keys, 0.5, "bm25")
+        for ident in identifiers(query)[:3]:
+            add([r[0] for r in self.find_symbols(conn, ident, limit=10)], 0.5, "symbol")
+        return sorted(hits.values(), key=lambda h: -h.score)[:k]
+
+    def _format_hits(self, conn, ranked: list[Hit]) -> list[str]:
+        out: list[str] = []
+        for n, h in enumerate(ranked, start=1):
+            if h.key.startswith("file:"):
+                path = h.key[5:]
+                out.append(f"[{n}] file {path}  (why: {','.join(h.why)})")
+                continue
+            row = conn.execute(
+                "SELECT key, kind, qualname, path, start_line, end_line, signature, doc, body_sha256 FROM code.symbols "
+                "WHERE repo=%s AND key=%s AND valid_to IS NULL", (self.slug, h.key)).fetchone()
+            if row:
+                block = self._fmt_symbol(conn, row, n, snippet_lines=12 if n <= 2 else 0, with_neighbours=n <= 3)
+                block[0] += f"  (why: {','.join(h.why)})"
+                out += block
+        return out
