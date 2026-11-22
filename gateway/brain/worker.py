@@ -111,6 +111,34 @@ def link_memory_to_code(conn, document_id: str) -> int:
     return len(targets)
 
 
+def retain_session(payload: dict, repo: str | None, session_id: str | None) -> bool:
+    """Condense the ended session's conversation and retain it as a provisional observation; Hindsight's
+    extractor turns it into facts/decisions. Skips trivial sessions. Raises if Hindsight is unavailable
+    (the event is retried)."""
+    import asyncio as _aio
+    from .memory import Memory
+    from .transcript import condense
+    text = condense(payload.get("transcript_path") or "", 7000)
+    if len(text) < 400:
+        return False
+
+    async def go():
+        m = Memory()
+        try:
+            if not await m.healthy():
+                raise RuntimeError("hindsight unavailable")
+            return await m.retain("Session summary (conversation only):\n" + text, kind="observation",
+                                  scope="repo" if repo else "global", repo=repo, source="hook:session-end",
+                                  session_id=session_id, context="session-end")
+        finally:
+            await m.close()
+    res = _aio.run(go())
+    return bool(res.get("stored"))
+
+
+MAX_ATTEMPTS = {"session.ended": 40}  # ~20 min of retries at the 30 s poll (Hindsight may be restarting)
+
+
 def process_events(conn) -> int:
     rows = conn.execute(
         "SELECT id, kind, payload FROM brain.events WHERE status='pending' ORDER BY id LIMIT 200 FOR UPDATE SKIP LOCKED").fetchall()
@@ -119,12 +147,16 @@ def process_events(conn) -> int:
         try:
             if kind == "memory.retained":
                 link_memory_to_code(conn, payload.get("document_id"))
+            elif kind == "session.ended":
+                row = conn.execute("SELECT scope, session_id FROM brain.events WHERE id=%s", (eid,)).fetchone()
+                retain_session(payload, row[0], row[1])
             conn.execute("UPDATE brain.events SET status='done', attempts=attempts+1 WHERE id=%s", (eid,))
             done += 1
         except Exception as e:
             conn.rollback()
-            conn.execute("UPDATE brain.events SET attempts=attempts+1, error=%s, status=CASE WHEN attempts >= 4 THEN 'failed' ELSE 'pending' END WHERE id=%s",
-                         (str(e)[:500], eid))
+            limit = MAX_ATTEMPTS.get(kind, 4)
+            conn.execute("UPDATE brain.events SET attempts=attempts+1, error=%s, status=CASE WHEN attempts >= %s THEN 'failed' ELSE 'pending' END WHERE id=%s",
+                         (str(e)[:500], limit, eid))
     conn.commit()
     return done
 
