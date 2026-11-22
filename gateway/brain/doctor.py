@@ -34,17 +34,26 @@ def listeners(port: int) -> list[tuple[str, int]]:
     return res
 
 
-def tree_footprint_gb(pid: int) -> float:
-    """Physical footprint (macOS `footprint`) summed over the process tree. Unlike RSS this includes
-    Metal/IOAccelerator memory, which is where MLX keeps model weights (RSS under-reports ~20x)."""
+def _footprint_bytes(pid: int) -> tuple[int, int]:
+    """(phys_footprint, phys_footprint_peak) in bytes. The formatted output rounds anything >= 10 GiB to a
+    whole GiB ("13 GB"), so read exact bytes; the peak is the kernel's lifetime high-water mark for the
+    process (catches spikes a sampler misses)."""
     import re as _re
-    total = 0.0
-    for p in tree_pid_list(pid):
-        out = _run(["footprint", "-p", str(p)])
-        m = _re.search(r"phys_footprint:\s*([\d.]+)\s*(KB|MB|GB)", out)
-        if m:
-            total += float(m.group(1)) * {"KB": 1 / 1048576, "MB": 1 / 1024, "GB": 1.0}[m.group(2)]
-    return total
+    out = _run(["footprint", "-f", "bytes", "-p", str(pid)])
+    cur = _re.search(r"phys_footprint:\s*(\d+)\s*B", out)
+    peak = _re.search(r"phys_footprint_peak:\s*(\d+)\s*B", out)
+    return (int(cur.group(1)) if cur else 0, int(peak.group(1)) if peak else 0)
+
+
+def tree_footprint_gb(pid: int) -> float:
+    """Physical footprint (macOS `footprint`, GiB) summed over the process tree. Unlike RSS this includes
+    Metal/IOAccelerator memory, which is where MLX keeps model weights (RSS under-reports ~20x)."""
+    return sum(_footprint_bytes(p)[0] for p in tree_pid_list(pid)) / 2**30
+
+
+def tree_footprint_peak_gb(pid: int) -> float:
+    """Sum of each process's lifetime peak footprint (GiB): an upper bound on the tree's peak since start."""
+    return sum(_footprint_bytes(p)[1] for p in tree_pid_list(pid)) / 2**30
 
 
 def tree_rss_gb(pid: int) -> float:
@@ -166,6 +175,7 @@ def extra_checks() -> list[tuple[str, str, str]]:
 def run(verbose: bool = True) -> int:
     failures = 0
     total_rss = 0.0
+    total_peak = 0.0
     rows = []
     for name, s in SERVICES.items():
         loaded, pid = launchd_state(s["label"])
@@ -193,9 +203,10 @@ def run(verbose: bool = True) -> int:
             notes.append("health ok" if ok else f"health {body}")
         root_pid = pid or (ls[0][1] if ls else None)
         if root_pid:
-            g = tree_footprint_gb(root_pid)
+            g, pk = tree_footprint_gb(root_pid), tree_footprint_peak_gb(root_pid)
             total_rss += g
-            notes.append(f"footprint {g:.2f} GB")
+            total_peak += pk
+            notes.append(f"footprint {g:.2f} GB (lifetime peak {pk:.2f})")
             ext = external_connections(tree_pid_list(root_pid))
             if ext:
                 status, failures = FAIL, failures + 1
@@ -226,6 +237,9 @@ def run(verbose: bool = True) -> int:
         failures += 1
     print(f"  {'ram':10s} {st:15s} stack physical footprint {total_rss:.2f} GB vs {mode} budget {budget} GB "
           f"(loaded: {', '.join(loaded) or '-'}; * = pinned)")
+    # upper bound: each service's own high-water mark since it started (peaks need not coincide)
+    print(f"  {'ram-peak':10s} {OK if total_peak <= BUDGET_PEAK_GB else WARN:15s} sum of lifetime peaks {total_peak:.2f} GB "
+          f"vs peak budget {BUDGET_PEAK_GB} GB (upper bound since each service started; GB = GiB)")
     # system
     vm = _run(["memory_pressure", "-Q"]).strip().splitlines()
     print(f"  {'system':10s} {OK:15s} {vm[-1] if vm else ''}; disk free {shutil.disk_usage(HOME).free/1e9:.0f} GB")
