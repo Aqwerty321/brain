@@ -110,7 +110,22 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
                                 "display": f"{kind} {q}  {path}:{s}-{e}" + (f" — {_short(doc, 120)}" if doc else ""), "rank": i})
         return out
 
-    arms = [mem_arm(b) for b in banks(scope, repo)] + [code_arm()]
+    async def docs_arm():
+        from .docs.store import search_nodes
+        def run():
+            from .db import connect
+            with connect() as conn:
+                return search_nodes(conn, query, repo if scope != "global" else None, 12)
+        try:
+            rows = await asyncio.to_thread(run)
+        except Exception as e:
+            log.warning("docs arm failed: %s", e)
+            return []
+        return [{"layer": "docs", "id": f"{r[0]}:{r[1]}", "text": f"{r[2]} › {r[3]}\n{r[9]}",
+                 "display": f"{r[2]} › {r[3]}  ({r[5]}:{r[6]}-{r[7]}) doc_read('{r[0]}:{r[1]}')" + (f" — {_short(r[4], 140)}" if r[4] else ""),
+                 "rank": i} for i, r in enumerate(rows)]
+
+    arms = [mem_arm(b) for b in banks(scope, repo)] + [code_arm(), docs_arm()]
     for res in await asyncio.gather(*arms):
         cands.extend(res)
     if not cands:
@@ -128,7 +143,7 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
     for c, s in zip(pool, scores):
         st = statuses.get(c.get("doc") or "", "approved")
         c["status"] = st
-        c["score"] = s * (0.9 if st == "provisional" else 1.0) * (1.1 if (c.get("bank", "").startswith("repo-") or c["layer"] == "code") else 1.0)
+        c["score"] = s * (0.9 if st == "provisional" else 1.0) * (1.1 if (c.get("bank", "").startswith("repo-") or c["layer"] in ("code", "docs")) else 1.0)
     pool.sort(key=lambda c: -c["score"])
     lines, used = [], 0
     budget_chars = token_budget * 4
@@ -137,7 +152,7 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
             when = (c.get("when") or "")[:10]
             line = f"- [mem {c['bank']} {c.get('type') or ''} {when}{' provisional' if c['status'] == 'provisional' else ''} id:{c['id'][:12]}] {_short(c['text'], 400)}"
         else:
-            line = f"- [code] {c['display']}"
+            line = f"- [{c['layer']}] {c['display']}"
         if used + len(line) > budget_chars:
             break
         lines.append(line)
@@ -239,14 +254,18 @@ async def code_context(query_or_symbol: str, repo: str | None = None, token_budg
 
 @mcp.tool(structured_output=False)
 async def doc_tree(doc_id: str, ctx: Context = None) -> str:
-    """Table-of-contents tree (node ids + summaries) of an indexed long document."""
-    return "docs layer: not built yet (Phase 5). Use Read on the file directly for now."
+    """Table-of-contents tree of an indexed document: node ids, line ranges, one-line summaries.
+    doc_id: numeric id, repo-relative path (docs/adr/0012-x.md), or a title fragment ("ADR 0012").
+    Walk it, then doc_read('<doc>:<node_id>') the sections you need."""
+    from .docs.store import render_tree
+    return await asyncio.to_thread(render_tree, doc_id, header_repo(ctx))
 
 
 @mcp.tool(structured_output=False)
 async def doc_read(node_id: str, ctx: Context = None) -> str:
-    """Text of one node of an indexed document tree."""
-    return "docs layer: not built yet (Phase 5)."
+    """Full text of one document section: node_id as '<doc_id>:<node_id>' from doc_tree (e.g. '12:0003')."""
+    from .docs.store import read_node
+    return await asyncio.to_thread(read_node, node_id, header_repo(ctx))
 
 
 @mcp.tool(structured_output=False)

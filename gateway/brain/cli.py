@@ -44,6 +44,8 @@ def cmd_add_repo(a) -> int:
     slug = a.slug or repo_slug(root)
     print(f"indexing {root} as {slug} …")
     index_repo(root, slug=slug)
+    from .docs.store import index_repo_docs
+    print("docs:", index_repo_docs(root, slug))
     if _models_locked():
         from .code.embed import embed_repo
         embed_repo(slug)
@@ -92,6 +94,8 @@ def cmd_reindex(a) -> int:
         print(f"unknown repo {a.slug}")
         return 2
     index_repo(Path(row[0]), slug=a.slug)
+    from .docs.store import index_repo_docs
+    print("docs:", index_repo_docs(Path(row[0]), a.slug))
     if _models_locked():
         from .code.embed import embed_repo
         embed_repo(a.slug)
