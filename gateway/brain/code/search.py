@@ -34,6 +34,9 @@ CALLERS_RE = re.compile(
     r"\b(what|who|which)\s+(calls|uses|invokes|references|depends on|imports|instantiates)\b|"
     r"\b(callers?|usages?|uses|references|call sites?)\s+(of|to|for)\b|\bwhere\s+(is|are)\s+.+?\s+(used|called|referenced|invoked)\b",
     re.I)
+IMPACT_RE = re.compile(
+    r"\b(impact|blast radius|what (would|will|might|could) break|affected by|dependents? of|who depends on|"
+    r"tests? (for|covering|that (cover|exercise|test|call))|which tests|safe to (change|rename|remove|delete))\b", re.I)
 DEFINITION_RE = re.compile(r"\b(where\s+(is|are)\s+.+?\s+defined|definition\s+of|defined)\b", re.I)
 IDENT = re.compile(r"`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)|\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[a-z0-9]+_[a-z0-9_]+|[A-Z][A-Z0-9_]{3,})\b")
 FILE_LINE = re.compile(r"([\w./-]+\.\w{1,5}):(\d+)")
@@ -69,6 +72,8 @@ def identifiers(query: str) -> list[str]:
 def classify(query: str) -> str:
     if FILE_LINE.search(query) or "Traceback" in query or re.search(r'File "[^"]+", line \d+', query):
         return "trace"
+    if IMPACT_RE.search(query) and identifiers(query):
+        return "impact"
     if CALLERS_RE.search(query) and identifiers(query):
         return "callers"
     ids = identifiers(query)
@@ -233,6 +238,8 @@ class CodeContext:
                 body = self._trace(conn, query, k)
             elif intent == "callers":
                 body = self._callers(conn, query, k)
+            elif intent == "impact":
+                body = self._impact(conn, query)
             elif intent == "definition":
                 body = self._definition(conn, query, k)
                 if not body:
@@ -304,6 +311,54 @@ class CodeContext:
                 out.append(f"    {c[3]:<10} {c[0]}  {c[1]}:{c[2]}")
             if nb["tests"]:
                 out.append("  tests: " + " · ".join(sorted({c[1] for c in nb["tests"]})[:8]))
+        return out
+
+    def dependents(self, conn, key: str, depth: int = 3, cap: int = 600) -> list[tuple]:
+        """Reverse transitive closure over calls/references/implements (who depends on `key`), bounded."""
+        return conn.execute(
+            """WITH RECURSIVE dep(node, d) AS (
+                 SELECT %(k)s::text, 0
+                 UNION
+                 SELECT e.src, dep.d + 1 FROM code.edges e JOIN dep ON e.dst = dep.node
+                 WHERE e.repo = %(r)s AND e.kind IN ('calls','references','implements') AND dep.d < %(depth)s
+                   AND e.src NOT LIKE 'file:%%')
+               SELECT s.key, s.qualname, s.kind, s.path, s.start_line, min(dep.d) AS d
+               FROM dep JOIN code.symbols s ON s.repo = %(r)s AND s.key = dep.node AND s.valid_to IS NULL
+               WHERE dep.d > 0 GROUP BY s.key, s.qualname, s.kind, s.path, s.start_line
+               ORDER BY d, s.path, s.start_line LIMIT %(cap)s""",
+            {"k": key, "r": self.slug, "depth": depth, "cap": cap}).fetchall()
+
+    def _impact(self, conn, query: str) -> list[str]:
+        out: list[str] = []
+        for ident in identifiers(query)[:1]:
+            rows = self.find_symbols(conn, ident, limit=1)
+            if not rows:
+                out.append(f"(no symbol matches {ident!r})")
+                continue
+            row = rows[0]
+            out += self._fmt_symbol(conn, row, 1, snippet_lines=0, with_neighbours=False)
+            deps = self.dependents(conn, row[0])
+            prod = [d for d in deps if not TEST_PATH.search(d[3])]
+            tests = [d for d in deps if TEST_PATH.search(d[3]) and d[2] in ("function", "method") and d[1].split(".")[-1].startswith("test")]
+            direct = [d for d in prod if d[5] == 1]
+            files = sorted({d[3] for d in prod})
+            out.append(f"  direct dependents ({len(direct)}): " + " · ".join(f"{d[1]} {d[3]}:{d[4]}" for d in direct[:10])
+                       + (" …" if len(direct) > 10 else ""))
+            out.append(f"  transitive (≤3 hops): {len(prod)} symbols in {len(files)} files: " + ", ".join(files[:12]) + (" …" if len(files) > 12 else ""))
+            cc = conn.execute(
+                "SELECT substr(dst, 6), weight, count FROM code.edges WHERE repo=%s AND kind='cochanged' AND src=%s ORDER BY weight DESC LIMIT 6",
+                (self.slug, f"file:{row[3]}")).fetchall()
+            if cc:
+                out.append("  usually changes together with (git): " + ", ".join(f"{p} ({n}×)" for p, _w, n in cc))
+            if tests:
+                node_ids = sorted({f"{t[3]}::{t[1].replace('.', '::')}" for t in tests})
+                tfiles = sorted({t[3] for t in tests})
+                out.append(f"  tests exercising it ({len(node_ids)} in {len(tfiles)} files):")
+                out += [f"    {n}" for n in node_ids[:12]] + (["    …"] if len(node_ids) > 12 else [])
+                cmd_targets = node_ids if len(node_ids) <= 15 else tfiles
+                out.append("  run: pytest -q " + " ".join(cmd_targets[:30]))
+            else:
+                out.append("  tests exercising it: none found via the call graph. Consider adding one before changing it.")
         return out
 
     def _trace(self, conn, query: str, k: int) -> list[str]:
