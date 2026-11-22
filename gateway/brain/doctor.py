@@ -209,11 +209,23 @@ def run(verbose: bool = True) -> int:
         rows.append((name, status, ", ".join(notes)))
     for name, st, note in rows:
         print(f"  {name:10s} {st:15s} {note}")
-    # RAM budget
-    st = OK if total_rss <= BUDGET_STEADY_GB else FAIL
+    # RAM budget: steady unless a non-pinned model (the on-demand extraction LLM) is resident -> peak
+    loaded, transient = [], []
+    try:
+        st_json = json.loads(_fetch("http://127.0.0.1:8000/v1/models/status"))
+        for m in st_json.get("models", []):
+            if m.get("loaded"):
+                loaded.append(m["id"] + ("*" if m.get("pinned") else ""))
+                if not m.get("pinned"):
+                    transient.append(m["id"])
+    except Exception:
+        pass
+    budget, mode = (BUDGET_PEAK_GB, "peak") if transient else (BUDGET_STEADY_GB, "steady")
+    st = OK if total_rss <= budget else FAIL
     if st == FAIL:
         failures += 1
-    print(f"  {'ram':10s} {st:15s} stack physical footprint {total_rss:.2f} GB (steady budget {BUDGET_STEADY_GB} GB, peak {BUDGET_PEAK_GB} GB)")
+    print(f"  {'ram':10s} {st:15s} stack physical footprint {total_rss:.2f} GB vs {mode} budget {budget} GB "
+          f"(loaded: {', '.join(loaded) or '-'}; * = pinned)")
     # system
     vm = _run(["memory_pressure", "-Q"]).strip().splitlines()
     print(f"  {'system':10s} {OK:15s} {vm[-1] if vm else ''}; disk free {shutil.disk_usage(HOME).free/1e9:.0f} GB")
