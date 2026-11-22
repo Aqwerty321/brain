@@ -158,3 +158,9 @@ Source: a subagent read ~30 files via `gh api`, read-only. Its findings were ver
 - a job lease plus a memory-pressure gate (`kern.memorystatus_vm_pressure_level`) for heavy jobs;
 - gitleaks for the commit gate;
 - `doctor` checks: hook matchers vs `claude mcp list` tool names, index staleness via `git rev-list --count`, backup age with a restore test, review-queue size.
+
+## Latency targets: how they are met (and one deviation)
+
+- **`code_context`:** adaptive rerank. When ≥2 independent arms agree on #1, the reranker is skipped. p50 147 ms, p95 535 ms on the eval mix, with no quality loss (EVAL.md).
+- **`recall`:** one rerank of the MDEMG-gated **top 8** (× 400 chars), not "the top 50" as the prompt says. Reranking 50 costs ~0.8 s on this Mac with the 0.6B reranker, and 10 already cost ~220 ms. Result: p50 240 ms, p95 267 ms. The quality impact will be measured on the memory and docs evals; if it costs recall, a two-tier mode (fast default, `token_budget`-triggered deep rerank) is the fallback.
+- **Batched rerank scoring** was tried as an oMLX patch and reverted (1.1–1.2×, unstable rankings on bf16; PATCHES.md O1).

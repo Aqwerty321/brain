@@ -93,7 +93,9 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
             return []
         try:
             cc = code_ctx(repo)
-            intent, hits = await asyncio.to_thread(cc.rank, query, 15)
+            # no inner rerank (recall reranks ONCE) and no dense sub-arm: Hindsight is already embedding the
+            # query on the same GPU; code_context remains the full dense+rerank code tool
+            intent, hits = await asyncio.to_thread(cc.rank, query, 15, False, False)
         except Exception as e:
             log.warning("code arm failed: %s", e)
             return []
@@ -126,19 +128,27 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
                  "rank": i} for i, r in enumerate(rows)]
 
     arms = [mem_arm(b) for b in banks(scope, repo)] + [code_arm(), docs_arm()]
+    t_arms = time.perf_counter()
     for res in await asyncio.gather(*arms):
         cands.extend(res)
+    arms_ms = (time.perf_counter() - t_arms) * 1000
+    layer_counts = {L: sum(1 for c in cands if c["layer"] == L) for L in ("memory", "code", "docs")}
     if not cands:
         return f"recall: nothing found for {query!r} (scope={scope}, repo={repo or '-'})"
-    # RRF across arms (k=60), then ONE cross-encoder rerank over the top 40
+    # RRF across arms (k=60), MDEMG sparse gate (<= 20), then ONE cross-encoder rerank on short texts
+    from .code.gate import sparse_gate
     for c in cands:
         c["rrf"] = 1.0 / (60 + c["rank"] + 1)
-    pool = sorted(cands, key=lambda c: -c["rrf"])[:40]
+    ordered = sorted(cands, key=lambda c: -c["rrf"])
+    active, _dropped = sparse_gate([(str(i), c["rrf"]) for i, c in enumerate(ordered[:40])], 0.95, 6, 8)
+    pool = [ordered[int(i)] for i, _ in active]
+    t_rr = time.perf_counter()
     try:
-        scores = await models.rerank(query, [c["text"] for c in pool])
+        scores = await models.rerank(query, [c["text"][:400] for c in pool])
     except Exception as e:
         log.warning("rerank failed (%s); using RRF order", e)
         scores = [c["rrf"] for c in pool]
+    rerank_ms = (time.perf_counter() - t_rr) * 1000
     statuses = await mem.statuses([c["doc"] for c in pool if c.get("doc")])
     keep = [(c, sc) for c, sc in zip(pool, scores) if statuses.get(c.get("doc") or "", "approved") not in ("quarantined", "rejected")]
     pool, scores = [c for c, _ in keep], [sc for _, sc in keep]
@@ -162,7 +172,9 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
         used += len(line)
     ms = (time.perf_counter() - t0) * 1000
     await log_activation("recall", session_id, repo, query, pool[: len(lines)], ms)
-    return f"recall scope={scope} repo={repo or '-'} ({ms:.0f} ms, {len(lines)}/{len(cands)} items)\n" + "\n".join(lines)
+    layers = " ".join(f"{k}={v}" for k, v in layer_counts.items())
+    return (f"recall scope={scope} repo={repo or '-'} ({ms:.0f} ms: arms {arms_ms:.0f}, rerank {rerank_ms:.0f} on {len(pool)}; "
+            f"{len(lines)}/{len(cands)} items; layers {layers})\n" + "\n".join(lines))
 
 
 async def log_activation(tool: str, session_id: str | None, repo: str | None, query: str, items: list[dict], ms: float) -> None:

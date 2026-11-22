@@ -207,7 +207,7 @@ class CodeContext:
         return {"status": status, "evidence_id": cand["evidence_id"], "range_sha256": cand["range_sha256"], "lines": lines}
 
     # ------------------------------------------------------------------ ranking (shared by eval)
-    def rank(self, query: str, k: int = 50) -> tuple[str, list[Hit]]:
+    def rank(self, query: str, k: int = 50, rerank: bool = True, dense: bool = True) -> tuple[str, list[Hit]]:
         intent = classify(query)
         with connect() as conn:
             if intent == "callers":
@@ -227,7 +227,7 @@ class CodeContext:
                 if rows:
                     return intent, [Hit(r[0], 1.0, ["symbol"]) for r in rows][:k]
                 intent = "search"
-            return intent, self._search_hits(conn, query, k)
+            return intent, self._search_hits(conn, query, k, rerank=rerank, dense=dense)
 
     def _keys_for_qualnames(self, conn, qualnames: list[str]) -> list[str]:
         rows = conn.execute("SELECT qualname, key FROM code.symbols WHERE repo=%s AND valid_to IS NULL AND qualname = ANY(%s)",
@@ -504,7 +504,7 @@ class CodeContext:
         ranked = self._search_hits(conn, query, k)
         return self._format_hits(conn, ranked)
 
-    def _search_hits(self, conn, query: str, k: int) -> list[Hit]:
+    def _search_hits(self, conn, query: str, k: int, rerank: bool = True, dense: bool = True) -> list[Hit]:
         hits: dict[str, Hit] = {}
 
         arm_top: dict[str, str] = {}
@@ -536,7 +536,7 @@ class CodeContext:
             idx = bm25(self.slug)
             if idx is not None:
                 add(chunk_keys([int(cid) for cid, _ in idx.search(query, 100)]), weights["bm25"], "bm25")
-        if weights.get("dense"):
+        if weights.get("dense") and dense:
             try:
                 qv = query_vector(query)
                 add(chunk_keys(dense_search(conn, self.slug, qv, 100)), weights["dense"], "dense")
@@ -555,7 +555,7 @@ class CodeContext:
             pr = personalized_pagerank(neighbourhood(conn, self.slug, list(seeds)), seeds)
             add([kk for kk in pr if not kk.startswith("mem:")][:100], weights["ppr"], "ppr")
         ranked = sorted(hits.values(), key=lambda h: -h.score)
-        w = rerank_weight()
+        w = rerank_weight() if rerank else 0.0
         if w > 0 and len(ranked) > 1:
             import os as _os
             agree = sum(1 for top in arm_top.values() if top == ranked[0].key)

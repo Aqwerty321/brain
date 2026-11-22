@@ -132,3 +132,16 @@ Targets (prompt): p50 ≤ 300 ms, p95 ≤ 800 ms → **met by ADAPTIVE** on the 
 | Extraction LLM | pending: Hindsight-pipeline bake-off (Qwen3.5-9B / Gemma-4-12B / Qwen3-14B, ± TurboQuant KV) | |
 
 Pinned RAM ≈ 5.4 GB (embedder 4.2 + reranker 1.2); steady stack ≈ 8.7 GB (budget 12); peak with a 9–14B 4-bit LLM ≈ 14–17 GB (budget 18).
+
+## `recall` end-to-end latency (gateway, warm, repo `brain`, 12 questions)
+
+Fusion: memory (Hindsight) ‖ code (lexical + symbol; no inner rerank, no dense, because Hindsight embeds on the same GPU) ‖ docs (english FTS), then RRF, MDEMG sparse gate, then one Qwen3-Reranker-0.6B pass.
+
+| Final rerank | p50 | p95 | notes |
+|---|---|---|---|
+| top 40 × 2,000 chars + code arm's own rerank (v1) | 1,200–1,800 | — | double reranking |
+| gate ≤ 20 × 500 chars, single rerank | 397 | 426 | |
+| gate ≤ 12 × 500 | 345 | 367 | arms ≈ 110–135 ms, rerank ≈ 220 ms |
+| **gate ≤ 8 × 400** | **240** | **267** | rerank median 128 ms. **Meets p50 ≤ 300 / p95 ≤ 800** |
+
+Quality cost of the shallower rerank: to be measured on the memory (LongMemEval through Hindsight) and docs eval sets once populated (ROADMAP).

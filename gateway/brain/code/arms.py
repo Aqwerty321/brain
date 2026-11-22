@@ -23,7 +23,7 @@ from .text import tokens
 _LOCK = threading.Lock()
 _CACHE: dict[tuple[str, str], object] = {}
 
-DEFAULT_ARMS = "bm25:0.5,symbol:0.5"
+DEFAULT_ARMS = "bm25:0.5,symbol:0.5,dense:0.5"  # measured winner (EVAL.md end-to-end table), locked 2026-11-22
 
 
 def arm_weights() -> dict[str, float]:
