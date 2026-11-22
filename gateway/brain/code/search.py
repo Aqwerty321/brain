@@ -422,10 +422,17 @@ class CodeContext:
         for path, ranges in sorted(hunks.items()):
             syms = []
             for a, b in ranges:
-                for q, kind, sl in conn.execute(
-                        """SELECT qualname, kind, start_line FROM code.symbols WHERE repo=%s AND valid_to IS NULL AND path=%s
-                             AND kind IN ('function','method','class') AND start_line <= %s AND end_line >= %s
-                           ORDER BY end_line - start_line LIMIT 1""", (self.slug, path, b, a)).fetchall():
+                rows = conn.execute(
+                    """SELECT qualname, start_line, end_line FROM code.symbols WHERE repo=%s AND valid_to IS NULL AND path=%s
+                         AND kind IN ('function','method','class') AND start_line <= %s AND end_line >= %s ORDER BY start_line""",
+                    (self.slug, path, b, a)).fetchall()
+                covered = [r for r in rows if a <= r[1] and r[2] <= b]
+                if covered:  # hunk spans whole symbols: list the outermost ones
+                    picked = [r for r in covered if not any(o is not r and o[1] <= r[1] and r[2] <= o[2] for o in covered)]
+                else:        # narrow hunk inside a symbol: the innermost container
+                    cont = [r for r in rows if r[1] <= a and b <= r[2]]
+                    picked = [min(cont, key=lambda r: r[2] - r[1])] if cont else []
+                for q, _s, _e in picked:
                     if q not in syms:
                         syms.append(q)
             lines_changed = sum(b - a + 1 for a, b in ranges)
