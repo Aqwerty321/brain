@@ -23,6 +23,8 @@ from graphkv_core.traces import stack_trace_targets
 from ..db import connect
 from .arms import arm_weights, get_arm
 from .bm25 import BM25Index
+from .embed import dense_search, query_vector
+from .ppr import neighbourhood, personalized_pagerank
 from .indexer import bm25_path, sha256_text
 
 TEST_PATH = re.compile(r"(^|/)(tests?|testing)/|(^|/)test_[^/]*\.py$|_test\.(py|go|ts|js)$|\.(spec|test)\.(ts|js)$")
@@ -327,6 +329,13 @@ class CodeContext:
             idx = bm25(self.slug)
             if idx is not None:
                 add(chunk_keys([int(cid) for cid, _ in idx.search(query, 100)]), weights["bm25"], "bm25")
+        if weights.get("dense"):
+            try:
+                qv = query_vector(query)
+                add(chunk_keys(dense_search(conn, self.slug, qv, 100)), weights["dense"], "dense")
+            except Exception as e:  # no vectors yet / oMLX down -> lexical only
+                conn.rollback()
+                self._dense_error = str(e)
         for name in ("bm25s", "chargram"):
             if weights.get(name):
                 arm = get_arm(name, self.slug)
@@ -334,6 +343,10 @@ class CodeContext:
         if weights.get("symbol"):
             for ident in identifiers(query)[:3]:
                 add([r[0] for r in self.find_symbols(conn, ident, limit=10)], weights["symbol"], "symbol")
+        if weights.get("ppr") and hits:
+            seeds = {h.key: h.score for h in sorted(hits.values(), key=lambda h: -h.score)[:30]}
+            pr = personalized_pagerank(neighbourhood(conn, self.slug, list(seeds)), seeds)
+            add([kk for kk in pr if not kk.startswith("mem:")][:100], weights["ppr"], "ppr")
         return sorted(hits.values(), key=lambda h: -h.score)[:k]
 
     def _format_hits(self, conn, ranked: list[Hit]) -> list[str]:
