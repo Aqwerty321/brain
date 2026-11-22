@@ -209,12 +209,22 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--approve-all-older-than", type=int)
     sub.add_parser("mcp-install")
     s = sub.add_parser("hooks-install"); s.add_argument("--dry-run", action="store_true")
-    for planned in ["index-doc", "eval", "backup", "rebuild"]:
+    sub.add_parser("backup", help="export the Markdown mirror (git) + pg_dump (14 dailies)")
+    sub.add_parser("nightly", help="reindex, prune, auto-promote, mirror, backup")
+    for planned in ["index-doc", "eval", "rebuild"]:
         sub.add_parser(planned, help="(lands in a later phase)")
     a = p.parse_args(argv)
     if a.cmd == "doctor":
         from . import doctor
         return doctor.run(verbose=True)
+    if a.cmd == "backup":
+        from .maintenance import export_mirror, pg_backup
+        print(json.dumps({"mirror": export_mirror(), "backup": pg_backup()}, indent=1))
+        return 0
+    if a.cmd == "nightly":
+        from .maintenance import nightly
+        print(json.dumps(nightly(), indent=1, default=str))
+        return 0
     handlers = {"status": cmd_status, "add-repo": cmd_add_repo, "remove-repo": cmd_remove_repo, "reindex": cmd_reindex,
                 "review": cmd_review, "mcp-install": cmd_mcp_install, "hooks-install": cmd_hooks_install}
     if a.cmd in handlers:
