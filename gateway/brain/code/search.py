@@ -36,6 +36,7 @@ CALLERS_RE = re.compile(
     re.I)
 OUTLINE_RE = re.compile(r"\b(outline|structure|symbols?|overview|what'?s|contents?)\s+(of|in)\s+[`'\"]?([\w./-]+\.\w{1,5})", re.I)
 SUBCLASS_RE = re.compile(r"\b(subclass(es)?|implementations?|implementers?|inherit(s|ing)?\s+from|derived from|children of)\b", re.I)
+CHANGED_RE = re.compile(r"\b(what('?s| has| have)?\s+changed|changes?\s+since|changed\s+since|recent(ly)?\s+changed|diff\s+(since|against|vs))\b", re.I)
 IMPACT_RE = re.compile(
     r"\b(impact|blast radius|what (would|will|might|could) break|affected by|dependents? of|who depends on|"
     r"tests? (for|covering|that (cover|exercise|test|call))|which tests|safe to (change|rename|remove|delete))\b", re.I)
@@ -72,6 +73,8 @@ def identifiers(query: str) -> list[str]:
 
 
 def classify(query: str) -> str:
+    if CHANGED_RE.search(query):
+        return "changed"
     if OUTLINE_RE.search(query):
         return "outline"
     if SUBCLASS_RE.search(query) and identifiers(query):
@@ -246,6 +249,8 @@ class CodeContext:
                 body = self._callers(conn, query, k)
             elif intent == "impact":
                 body = self._impact(conn, query)
+            elif intent == "changed":
+                body = self._changed(conn, query)
             elif intent == "outline":
                 body = self._outline(conn, query)
             elif intent == "subclasses":
@@ -369,6 +374,64 @@ class CodeContext:
                 out.append("  run: pytest -q " + " ".join(cmd_targets[:30]))
             else:
                 out.append("  tests exercising it: none found via the call graph. Consider adding one before changing it.")
+        return out
+
+    def _git(self, *args: str) -> str:
+        import subprocess
+        return subprocess.run(["git", "-C", str(self.root), *args], capture_output=True, text=True).stdout
+
+    def _base_rev(self, query: str) -> tuple[str | None, str]:
+        m = re.search(r"\b([0-9a-f]{7,40})\b", query)
+        if m and self._git("rev-parse", "--verify", "--quiet", m.group(1) + "^{commit}").strip():
+            return m.group(1), m.group(1)
+        m = re.search(r"\b(HEAD~\d+|HEAD\^+|main|master|origin/\S+)\b", query)
+        if m:
+            return m.group(1), m.group(1)
+        when = None
+        if re.search(r"\byesterday\b", query, re.I):
+            when = "1 day ago"
+        elif re.search(r"\blast week\b", query, re.I):
+            when = "1 week ago"
+        else:
+            m = re.search(r"(\d+)\s*(hour|day|week)s?\s*ago", query, re.I) or re.search(r"\b(\d{4}-\d{2}-\d{2})\b", query)
+            if m:
+                when = m.group(0)
+        if when:
+            rev = self._git("rev-list", "-1", f"--before={when}", "HEAD").strip()
+            return (rev or None), when
+        return "HEAD", "the last commit (uncommitted changes)"
+
+    def _changed(self, conn, query: str) -> list[str]:
+        if not self._git("rev-parse", "--is-inside-work-tree").strip():
+            return ["(this repo has no git history here)"]
+        base, label = self._base_rev(query)
+        if not base:
+            return [f"(no commit before {label})"]
+        diff = self._git("diff", "-U0", "--no-color", base, "--")
+        hunks: dict[str, list[tuple[int, int]]] = {}
+        cur = None
+        for line in diff.splitlines():
+            if line.startswith("+++ "):
+                cur = line[6:] if line.startswith("+++ b/") else None
+            elif line.startswith("@@") and cur:
+                m = re.search(r"\+(\d+)(?:,(\d+))?", line)
+                start, n = int(m.group(1)), int(m.group(2) or 1)
+                hunks.setdefault(cur, []).append((start, start + max(n, 1) - 1))
+        untracked = [p for p in self._git("ls-files", "--others", "--exclude-standard").splitlines() if p]
+        out = [f"changed since {label} ({base[:12]}): {len(hunks)} files modified, {len(untracked)} untracked"]
+        for path, ranges in sorted(hunks.items()):
+            syms = []
+            for a, b in ranges:
+                for q, kind, sl in conn.execute(
+                        """SELECT qualname, kind, start_line FROM code.symbols WHERE repo=%s AND valid_to IS NULL AND path=%s
+                             AND kind IN ('function','method','class') AND start_line <= %s AND end_line >= %s
+                           ORDER BY end_line - start_line LIMIT 1""", (self.slug, path, b, a)).fetchall():
+                    if q not in syms:
+                        syms.append(q)
+            lines_changed = sum(b - a + 1 for a, b in ranges)
+            out.append(f"  {path}  (~{lines_changed} lines in {len(ranges)} hunks)" + (": " + ", ".join(syms[:10]) if syms else ""))
+        if untracked:
+            out.append("  untracked: " + ", ".join(untracked[:12]) + (" …" if len(untracked) > 12 else ""))
         return out
 
     def _outline(self, conn, query: str) -> list[str]:

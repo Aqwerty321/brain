@@ -13,3 +13,6 @@ bin/
 models-ref/
 config/secrets.env
 config/hindsight.override.env
+tools/
+var/
+eval/results/

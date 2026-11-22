@@ -29,10 +29,10 @@ from .chunker import Chunk, build_chunks, qualified_name
 VAR = Path.home() / "brain/var"
 TOOLS = Path.home() / "brain/tools"
 STRUCTURAL = ("contains", "calls", "references", "imports", "implements")
-DEFAULT_EXCLUDE = [
-    "vendor/*", "third_party/*", "node_modules/*", "build/*", "dist/*", ".venv/*", "venv/*",
-    "*.min.js", "*_pb2.py", "*.lock", "site-packages/*", "__pycache__/*",
-]
+DEFAULT_EXCLUDE = ["*.min.js", "*_pb2.py", "*.lock", "*.map"]
+# Directory names excluded at ANY depth (vendored/third-party/generated/environment trees).
+EXCLUDE_DIRS = {"vendor", "third_party", "node_modules", "build", "dist", ".venv", "venv", ".venvs", "site-packages",
+                "__pycache__", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache", "target", ".next", ".gradle"}
 CODE_EXT = {
     ".py": "python", ".pyi": "python", ".ts": "typescript", ".tsx": "typescript", ".js": "javascript",
     ".jsx": "javascript", ".go": "go", ".rs": "rust", ".c": "c", ".h": "c", ".cc": "cpp", ".cpp": "cpp",
@@ -77,7 +77,8 @@ def discover_files(root: Path, exclude: list[str]) -> list[str]:
                       if f.is_file() and not any(part.startswith(".") for part in f.relative_to(root).parts)}
     out = []
     for p in sorted(candidates):
-        if any(fnmatch.fnmatch(p, pat) for pat in exclude):
+        parts = p.split("/")
+        if any(seg in EXCLUDE_DIRS for seg in parts[:-1]) or any(fnmatch.fnmatch(p, pat) for pat in exclude):
             continue
         ext = Path(p).suffix.lower()
         if ext in CODE_EXT or ext in CONFIG_EXT:
@@ -86,16 +87,49 @@ def discover_files(root: Path, exclude: list[str]) -> list[str]:
     return out
 
 
-def run_scip_python(root: Path, slug: str, project: str) -> tuple[Path, str]:
+def run_scip_python(root: Path, slug: str, project: str, files: list[str]) -> tuple[Path, str]:
+    """Index the discovered Python files with scip-python, one `--target-only` run per top-level
+    directory (and per root-level file). pyright ignores .gitignore, so a whole-project run crawls
+    vendored/ignored trees (the ~/brain repo produced an EMPTY index that way); target runs analyse
+    only what discover_files() kept, while imports still resolve project-wide. Target-relative paths
+    are rewritten to repo-relative and the per-target indexes are merged into one SCIP Index."""
+    from graphkv_core.scip import scip_pb2
     out = VAR / "scip" / slug / "index.scip"
-    out.parent.mkdir(parents=True, exist_ok=True)
+    part_dir = out.parent / "parts"
+    part_dir.mkdir(parents=True, exist_ok=True)
     tool = TOOLS / "node_modules/.bin/scip-python"
     version = subprocess.run([str(tool), "--version"], capture_output=True, text=True).stdout.strip()
-    proc = subprocess.run([str(tool), "index", ".", "--project-name", project, "--output", str(out), "--quiet"],
-                          cwd=root, capture_output=True, text=True, timeout=3600)
-    if not out.exists():
-        raise RuntimeError(f"scip-python failed: {proc.stderr[-2000:]}")
-    return out, f"scip-python {version}"
+    py = [f for f in files if CODE_EXT.get(Path(f).suffix.lower()) == "python"]
+    targets = sorted({f.split("/", 1)[0] if "/" in f else f for f in py})
+    merged = scip_pb2.Index()
+    seen_docs: set[str] = set()
+    errors = []
+    for i, target in enumerate(targets):
+        part = part_dir / f"part{i}.scip"
+        part.unlink(missing_ok=True)
+        proc = subprocess.run([str(tool), "index", ".", "--project-name", project, "--target-only", target,
+                               "--output", str(part), "--quiet"], cwd=root, capture_output=True, text=True, timeout=3600)
+        if not part.exists():
+            errors.append(f"{target}: {proc.stderr[-300:]}")
+            continue
+        idx = scip_pb2.Index()
+        idx.ParseFromString(part.read_bytes())
+        if not merged.HasField("metadata"):
+            merged.metadata.CopyFrom(idx.metadata)
+        for d in idx.documents:
+            rel = d.relative_path
+            if not (root / rel).exists() and (root / target / rel).exists():
+                rel = f"{target}/{rel}"
+            if rel in seen_docs:
+                continue
+            seen_docs.add(rel)
+            d.relative_path = rel
+            merged.documents.append(d)
+        merged.external_symbols.extend(idx.external_symbols)
+    if not merged.documents:
+        raise RuntimeError(f"scip-python produced no documents: {errors[:3]}")
+    out.write_bytes(merged.SerializeToString())
+    return out, f"scip-python {version} ({len(targets)} targets)"
 
 
 _FENCE = re.compile(r"^```[a-z]*\n(.*?)\n```\n?(.*)$", re.S)
@@ -158,7 +192,7 @@ def index_repo(root: Path, slug: str | None = None, exclude: list[str] | None = 
     graph: ScipGraph | None = None
     indexers: dict[str, str] = {}
     if any(CODE_EXT.get(Path(p).suffix.lower()) == "python" for p in texts):
-        scip_path, ver = run_scip_python(root, slug, project=slug)
+        scip_path, ver = run_scip_python(root, slug, project=slug, files=list(texts))
         indexers["python"] = ver
         keep = set(texts)
         graph = read_graph(scip_path, include=lambda p: p in keep, project=slug)
@@ -180,6 +214,13 @@ def index_repo(root: Path, slug: str | None = None, exclude: list[str] | None = 
             "SELECT path, content_sha256, id FROM code.files WHERE repo=%s AND valid_to IS NULL", (slug,))}
         shas = {p: sha256_text(txt) for p, txt in texts.items()}
         changed = [p for p in texts if current.get(p, (None,))[0] != shas[p]]
+        if graph is not None:
+            # self-heal: files SCIP defines symbols for but the DB has none (e.g. after a failed index run)
+            with_syms = {r[0] for r in conn.execute(
+                "SELECT DISTINCT path FROM code.symbols WHERE repo=%s AND valid_to IS NULL", (slug,)).fetchall()}
+            defined = {sym.path for sym in graph.symbols.values() if sym.kind in ("function", "method", "class")}
+            cs = set(changed)
+            changed += [p for p in texts if p in defined and p not in with_syms and p not in cs]
         removed = [p for p in current if p not in texts]
         rep.files_changed, rep.files_removed = len(changed), len(removed)
 
