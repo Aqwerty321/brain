@@ -1,0 +1,80 @@
+# NOTES — where reality differed from the master prompt
+
+Recon date: 2026-11-22. Machine: Apple M6, 24 GB, macOS 27.2.1, 821 GB free, Homebrew 7.0.14.
+
+## Pinned upstream commits (vendor/)
+
+| Project | Upstream | Pinned commit | Commit date |
+|---|---|---|---|
+| omlx | jundot/omlx | 8d2c9c62 | 2026-11-22 |
+| hindsight | vectorize-io/hindsight | 62a03bfc9 (hindsight-api 1.2.3) | 2026-11-21 |
+| mdemg | reh3376/mdemg | 6aec4736 | 2026-11-03 |
+| pageindex | VectifyAI/PageIndex | add6b17 (0.2.10) | 2026-11-21 |
+| turbovec | RyanCodrai/turbovec | c3b043b (1.1.2) | 2026-10-06 |
+| graphkv | (private, owner's) | — not cloned yet: no GitHub auth on this Mac | |
+
+All forks stay on upstream `main` until a patch is needed; patches go on `brain/<feature>` branches.
+
+## Infrastructure
+
+- **Postgres 18, not 17.** Homebrew's `pgvector` 0.8.7 bottle ships only for postgresql@18/@19 now. Building it by hand into the @17 keg would be wiped by `brew upgrade`, so I used **postgresql@18 (18.7)** with brew-managed pgvector. postgresql@17 is installed with its service stopped. Its empty cluster at `/opt/homebrew/var/postgresql@17` is untouched; uninstall it whenever you like.
+- Postgres overrides are appended to `/opt/homebrew/var/postgresql@18/postgresql.conf`: `listen_addresses='127.0.0.1'`, shared_buffers 512MB, and logs to `~/Library/Logs/brain/postgres-*.log`. launchd runs it via `brew services` (`homebrew.mxcl.postgresql@18`).
+- Python: system python is 3.9. I use uv-managed 3.13 venvs under `~/brain/.venvs/` (oMLX requires `>=3.11,<3.14`).
+- Also installed: go 1.27.4 (brew) and rust 1.100 (brew), for MDEMG and turbovec.
+
+## oMLX (0.8.2)
+
+- No positional model argument: `omlx serve --headless --host 127.0.0.1 --port 8000`. Config lives in `$OMLX_BASE_PATH/settings.json`; we use `~/brain/omlx-base`. Models load from local dirs only (`~/brain/models`), and HF-cache scanning is off.
+- Routing is by **directory name**: the name must contain `embed` or `rerank`. That's why `scripts/fetch_models.py` renames the downloads.
+- **Structured output needs the `grammar` extra** (xgrammar 0.2.8 + torch). Without it, `response_format=json_schema` *silently* falls back to prompt-only. It is installed.
+- **Reranker recipe verified in source** (`omlx/models/reranker.py`): official system prompt, `<Instruct>/<Query>/<Document>` format, empty `<think>` block, and score = `sigmoid(logit_yes − logit_no)`, which equals `softmax([no,yes])[1]`, computed in fp32. The `instruction` can be passed per request. Still to do: verify numerically against the reference transformers implementation.
+- **zerank-2** is `Qwen3ForCausalLM`. oMLX would score it with the Qwen3-Reranker template; whether that matches zerank's own template is unverified, so expect a mismatch until checked.
+- **The embedder adds no query instruction.** The gateway must prepend `Instruct: …\nQuery: ` for Qwen3-Embedding queries. `dimensions` does Matryoshka truncation and renormalizes.
+- Phone-home paths: a GitHub update check and an omlx.ai preset refresh (both admin-UI only), plus benchmark upload (user action only). `--headless` disables the admin UI. CORS defaults to `*`; we set `[]`.
+- Side effect: on startup oMLX writes `~/.omlx/bin/omlx-cluster-python` (a symlink shim), even with a custom base path.
+- Metal working-set cap is 17.8 GB by default (`iogpu.wired_limit_mb` unset). Our oMLX ceiling is 14 GB, which is below it, so no sysctl change is needed.
+
+## Hindsight (1.2.3)
+
+- The real package is `hindsight-api-slim`. `hindsight-api` is a meta-package pulling `[all]`, which includes local torch models and embedded pg0; we'll install **slim** plus only what's needed.
+- `--host` defaults to **0.0.0.0**, so we must pass `--host 127.0.0.1`. Port is 8888.
+- **Prompt said `RETAIN_MAX_COMPLETION_TOKENS` default ~ > 3000; actual default is 64000** (CHUNK_SIZE 3000 chars). For a local ~9–12B model we'll set it explicitly, e.g. 8192.
+- Schema is configurable (`HINDSIGHT_API_DATABASE_SCHEMA`), so it fits the shared DB with separate schemas.
+- The embedding column is `vector(N)`, not halfvec. Dimension is fixed once rows exist; `hindsight-admin reembed` exists.
+- **No metadata filter in recall**, only tags. So `source:claude-code`, `status:provisional` and `kind:decision` will be **tags** (metadata is also set, for display).
+- **No single-memory DELETE.** `PATCH /memories/{id}` `state=invalidated` soft-retires into an archive table. `forget` / `review reject` will use invalidate. Hard delete needs a DB-level operation or a document-scoped delete (we can give each gateway retain its own `document_id`, which makes `DELETE /documents/{id}` a true delete).
+- **No bi-temporal model.** Facts have `occurred_start/end` and `mentioned_at`. Supersession is handled by async LLM *consolidation into observations*, which get rewritten with history. Raw superseded facts are **not** invalidated automatically. This is exactly the §4.7 risk; the eval decides whether we patch.
+- Recall already does semantic + BM25 + graph + temporal → RRF(k=60) → cross-encoder → MMR → token budget.
+- No telemetry. OTEL is off by default. The tokenizer is bundled (no tiktoken download). The default `local` embedder/reranker download from HF; we use openai/cohere-compatible providers pointed at oMLX instead.
+- `@vectorize-io/hindsight-coding-agents`: defaults to **cloud** (`api.hindsight.vectorize.io`), **auto-updates via npm**, auto-seeds git history and spawns headless `claude -p` "codebase surveys". It also installs its own hooks and an MCP named `hindsight`. **Verdict: don't adopt.** It overlaps with brain-gateway hooks and has network-by-default behaviors. We may borrow ideas from its hook lifecycle.
+
+## MDEMG
+
+- **Much bigger than the prompt implies:** ~220k LOC of Go (go 1.26) with 172 HTTP routes. Storage has **no abstraction**: ~480 inline Cypher `tx.Run` sites across ~100 files.
+- **Faithful port to Postgres: estimated 6–10 engineer-weeks.** Recommendation (to confirm in `docs/code-layer.md`): don't port MDEMG; **re-implement its core algorithms** directly in the merged code layer on Postgres. That means Hebbian CO_ACTIVATED_WITH updates, semantic ASSOCIATED_WITH edges, L1/L2 clustering consolidation, weighted RRF, and spreading activation (later PPR). These are each a few hundred lines; the rest of MDEMG (jiminy, ape, conversation, gaps, …) is out of scope.
+- `LISTEN_ADDR` defaults to `:9999` (all interfaces). `serve` refuses to start without a reachable LLM unless `MDEMG_ALLOW_NO_LLM=1`.
+- The OpenAI embedding client hard-codes 3072 dims and sends no `dimensions` field.
+- One GDS call (`gds.similarity.cosine`) is used, but compose installs only APOC, so that path is likely broken upstream.
+- Code parsing is regex-based for 28 languages; tree-sitter is used only for symbols in 7 languages.
+
+## PageIndex (0.2.10)
+
+- Three modes: **flash** (default; no LLM for structure, uses layout/bookmarks), classic (LLM-heavy TOC pipeline), and markdown (heading-based).
+- The LLM goes through litellm. Point it at oMLX with `openai/<model>` + `OPENAI_BASE_URL`.
+- **There is no tree-search algorithm in the OSS repo.** Search is agentic tool use, which is exactly what we want, since Claude walks the tree via `doc_tree`/`doc_read`.
+- `extract_json` is fragile: it replaces every `None` and silently returns `{}`. We'll use oMLX `json_schema` constrained decoding for summaries instead.
+- Hidden fetch: litellm's model-cost map is downloaded from GitHub in a thread. Set `LITELLM_LOCAL_MODEL_COST_MAP=True`.
+- Local mode handles text PDFs only (no OCR).
+
+## turbovec (1.1.2)
+
+- **`pg_turbovec` is not in the repo** and I couldn't verify that it exists. The §4.5 benchmark will compare in-process turbovec vs pgvector `halfvec` HNSW; that comparison is enough.
+- Brute-force scan over 2/3/4-bit codes with NEON, inner product only (normalize first), and dims must be a multiple of 8. `IdMapIndex` provides u64 ids with O(1) remove. ~772 B/vector at d=1536 4-bit.
+
+## Models (checked on HF 2026-11-22)
+
+- All named candidates exist.
+- **`jinaai/jina-code-embeddings-1.5b` is CC-BY-NC-4.0** (non-commercial) and has no MLX conversion. It needs a conversion and your OK on the license.
+- `zerank-2` HF metadata says apache-2.0. The model card text still needs reading before adoption (as you asked).
+- Extraction-LLM candidates current as of Nov 2026: `gemma-4-12B-it-qat-4bit`, `Qwen3.5-9B-4bit`, `Qwen3-14B-4bit`.
+- **Budget tension:** 4B-8bit embedder + 4B-8bit reranker ≈ 8.6 GB of weights. With Postgres + Hindsight + gateway, steady state will likely be ~10–11 GB, at or above the 10 GB cap, and a 12B-4bit LLM (~7 GB) would push the peak past 16 GB. The bake-off measures real RSS. The likely outcome is a 0.6B reranker or a 9B-class LLM; I'll show the trade-off table.

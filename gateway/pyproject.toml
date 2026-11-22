@@ -1,0 +1,13 @@
+[project]
+name = "brain"
+version = "0.1.0"
+description = "Local brain: gateway + CLI"
+requires-python = ">=3.13,<3.14"
+dependencies = []
+
+[project.scripts]
+brain = "brain.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -1,0 +1,12 @@
+vendor/
+mirror/
+backups/
+models/
+.venv/
+__pycache__/
+*.pyc
+.env
+eval/data/raw/
+eval/results/*.jsonl
+omlx-base/
+bin/
