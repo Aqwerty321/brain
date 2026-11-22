@@ -97,6 +97,12 @@ All forks stay on upstream `main` until a patch is needed; patches go on `brain/
 - **`pg_turbovec` is not in the repo** and I couldn't verify that it exists. The §4.5 benchmark will compare in-process turbovec vs pgvector `halfvec` HNSW; that comparison is enough.
 - Brute-force scan over 2/3/4-bit codes with NEON, inner product only (normalize first), and dims must be a multiple of 8. `IdMapIndex` provides u64 ids with O(1) remove. ~772 B/vector at d=1536 4-bit.
 
+## Reranker verification (2026-11-22; `eval/checks/`)
+
+- **oMLX's Qwen3-Reranker recipe is correct.** With identical weights, oMLX `/v1/rerank` matches the official recipe run directly in MLX: mean |Δ| 0.0002 for `Qwen3-Reranker-4B` 8-bit and 0.007 for `0.6B-4bit` (`reranker_mlx_direct.py`).
+- **The 0.6B 4-bit quant is lossy.** Against the official transformers fp32 reference on `Qwen/Qwen3-Reranker-0.6B`, the same ranking held on 3/3 test queries, but scores are compressed (0.85→0.19, 0.97→0.62; mean |Δ| 0.14; `reranker_reference.py`). The fast fallback should be 0.6B at 8-bit/bf16 (~0.6–1.2 GB), not 4-bit. Added to the bake-off.
+- **zerank-2 is Apache-2.0** (MLX build, `zeroentropy/zerank-2`, and `zerank-2-reranker`; card text confirms). Its **scoring recipe differs from Qwen3-Reranker**: system=query, user=document, generation prompt, score = raw logit of token 9454 "Yes" (`sigmoid(score/5)` for 0–1). oMLX would silently apply the Qwen3 template, so it's benchmarked via direct MLX scoring. oMLX gets patched only if zerank wins.
+
 ## Models (checked on HF 2026-11-22)
 
 - All named candidates exist.
