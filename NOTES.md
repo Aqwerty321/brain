@@ -123,3 +123,7 @@ All forks stay on upstream `main` until a patch is needed; patches go on `brain/
 - **Rerank once.** Hindsight's reranker provider is set to `rrf`. `RecallRequest.rerank` is a *decision-model* option, not a cross-encoder switch, so the provider is the only way. The gateway runs the single Qwen3-Reranker pass across memory, code and docs.
 - **Governance:** one Hindsight document per retain. Reject means `DELETE /documents/{id}` (true delete); approve means a status change in `brain.memory_docs`.
 - **Postgres hardening:** SCRAM password auth on TCP (was `trust`), one role per service (`brain_hindsight`, `brain_gateway`), per-service schemas, `public` CREATE revoked. Unix-socket auth for the OS user is unchanged. The original `pg_hba.conf` is backed up next to it.
+
+## Measuring memory on Apple Silicon
+
+**RSS does not count MLX model weights.** MLX allocates them as Metal (`IOAccelerator`, graphics) memory. Measured 2026-11-22: oMLX with the 8B embedder and 4B reranker loaded showed **RSS 0.35 GB vs `phys_footprint` 8.41 GB** (7.35 GB IOAccelerator). Every RAM number in this project (`brain doctor`, bake-off footprints, budget tests) uses `footprint -p <pid>` summed over the process tree. The bake-off's per-model `model_footprint_gb` was footprint-based from the start; its early `omlx_peak_rss_gb` fields are invalid and ignored.

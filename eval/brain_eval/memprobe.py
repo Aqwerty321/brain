@@ -46,14 +46,14 @@ def footprint_gb(root: int) -> float:
 class PeakSampler:
     """with PeakSampler(pid) as s: ...; s.peak_gb"""
 
-    def __init__(self, pid: int, interval: float = 0.25):
+    def __init__(self, pid: int, interval: float = 1.0):
         self.pid, self.interval, self.peak_gb = pid, interval, 0.0
         self._stop = threading.Event()
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                self.peak_gb = max(self.peak_gb, rss_gb(self.pid))
+                self.peak_gb = max(self.peak_gb, footprint_gb(self.pid))
             except Exception:
                 pass
             time.sleep(self.interval)

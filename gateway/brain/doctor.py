@@ -33,6 +33,19 @@ def listeners(port: int) -> list[tuple[str, int]]:
     return res
 
 
+def tree_footprint_gb(pid: int) -> float:
+    """Physical footprint (macOS `footprint`) summed over the process tree. Unlike RSS this includes
+    Metal/IOAccelerator memory, which is where MLX keeps model weights (RSS under-reports ~20x)."""
+    import re as _re
+    total = 0.0
+    for p in tree_pid_list(pid):
+        out = _run(["footprint", "-p", str(p)])
+        m = _re.search(r"phys_footprint:\s*([\d.]+)\s*(KB|MB|GB)", out)
+        if m:
+            total += float(m.group(1)) * {"KB": 1 / 1048576, "MB": 1 / 1024, "GB": 1.0}[m.group(2)]
+    return total
+
+
 def tree_rss_gb(pid: int) -> float:
     """RSS of pid plus all descendants, in GB (measured via ps)."""
     out = _run(["ps", "-axo", "pid=,ppid=,rss="])
@@ -48,6 +61,35 @@ def tree_rss_gb(pid: int) -> float:
         total += rss.get(p, 0)
         stack.extend(kids.get(p, []))
     return total / 1024 / 1024
+
+
+def external_connections(pids: list[int]) -> list[str]:
+    """Established TCP connections from these processes to anything that is not loopback."""
+    if not pids:
+        return []
+    out = _run(["lsof", "-nP", "-a", "-iTCP", "-sTCP:ESTABLISHED", "-p", ",".join(map(str, pids))])
+    bad = []
+    for line in out.splitlines()[1:]:
+        name = line.split()[-2] if line.endswith("(ESTABLISHED)") else line.split()[-1]
+        remote = name.split("->")[-1] if "->" in name else ""
+        host = remote.rsplit(":", 1)[0].strip("[]")
+        if remote and host not in ("127.0.0.1", "::1", "localhost"):
+            bad.append(f"{line.split()[0]}({line.split()[1]})->{remote}")
+    return bad
+
+
+def tree_pid_list(pid: int) -> list[int]:
+    out = _run(["ps", "-axo", "pid=,ppid="])
+    kids: dict[int, list[int]] = {}
+    for line in out.splitlines():
+        p, pp = map(int, line.split())
+        kids.setdefault(pp, []).append(p)
+    res, stack = [], [pid]
+    while stack:
+        q = stack.pop()
+        res.append(q)
+        stack.extend(kids.get(q, []))
+    return res
 
 
 def http_ok(url: str) -> tuple[bool, str]:
@@ -96,9 +138,13 @@ def run(verbose: bool = True) -> int:
             notes.append("health ok" if ok else f"health {body}")
         root_pid = pid or (ls[0][1] if ls else None)
         if root_pid:
-            g = tree_rss_gb(root_pid)
+            g = tree_footprint_gb(root_pid)
             total_rss += g
-            notes.append(f"rss {g:.2f} GB")
+            notes.append(f"footprint {g:.2f} GB")
+            ext = external_connections(tree_pid_list(root_pid))
+            if ext:
+                status, failures = FAIL, failures + 1
+                notes.append(f"EXTERNAL CONNECTIONS {ext[:3]}")
         if s["label"].startswith("com.brain."):
             env = plist_env(s["label"])
             missing = [k for k in OFFLINE_ENV if env.get(k) != "1"]
@@ -112,7 +158,7 @@ def run(verbose: bool = True) -> int:
     st = OK if total_rss <= BUDGET_STEADY_GB else FAIL
     if st == FAIL:
         failures += 1
-    print(f"  {'ram':10s} {st:15s} stack RSS {total_rss:.2f} GB (steady budget {BUDGET_STEADY_GB} GB, peak {BUDGET_PEAK_GB} GB)")
+    print(f"  {'ram':10s} {st:15s} stack physical footprint {total_rss:.2f} GB (steady budget {BUDGET_STEADY_GB} GB, peak {BUDGET_PEAK_GB} GB)")
     # system
     vm = _run(["memory_pressure", "-Q"]).strip().splitlines()
     print(f"  {'system':10s} {OK:15s} {vm[-1] if vm else ''}; disk free {shutil.disk_usage(HOME).free/1e9:.0f} GB")
