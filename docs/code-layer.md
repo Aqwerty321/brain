@@ -1,6 +1,6 @@
 # Code layer design: GraphKV-Engine + MDEMG, merged on Postgres
 
-Status: **DRAFT, awaiting approval** (master prompt §4.2: nothing below gets built until you OK it).
+Status: **direction approved 2026-11-22** ("port all the things that help… no redundant/useless functionality"). Details below are the build plan.
 
 ## 1. What each side brings, and what we keep
 
@@ -20,21 +20,74 @@ Status: **DRAFT, awaiting approval** (master prompt §4.2: nothing below gets bu
 | C++26 engine (Drogon WS, CSR arena, USearch, Folly) | `src/`, `include/` | **Not deployed** (code untouched) | It's in-memory, NVIDIA/Docker-targeted and an extra always-on service, and its dense vectors are lexical projections. Postgres + real embeddings replace it within our RAM budget. |
 | Docker `execute_sandbox`, NATS + Rust Warden, OpenCode profile, `ingest_web_documentation`, `edit_source_code` | | **Not used here** | Claude Code has its own Bash/Edit. The docs layer handles docs. Docker isn't installed. |
 
-### MDEMG (`vendor/mdemg`, pinned `6aec4736`): re-implement the algorithms, don't port the code
+### MDEMG (`vendor/mdemg`, pinned `6aec4736`): faithful port of the useful subset, nothing redundant
 
-The Neo4j coupling is ~480 inline Cypher sites in ~100 files with no storage interface, so a port would be 6–10 engineer-weeks (see NOTES.md). The parts that matter are small and well specified, so they get **re-implemented in Python over Postgres**, citing MDEMG's code for each formula:
+**Decision (2026-11-22, you):** port everything that helps alongside the other layers, with time not a constraint and no redundant functionality.
 
-| MDEMG algorithm | Source | In merged layer |
+**Method:**
+- Translate the selected Go files to Python **with their tuned constants**, file:line cited in each module docstring.
+- Port the **pure Go unit tests alongside as golden tests**, so behaviour matches MDEMG.
+- Neo4j queries become SQL on the `code` schema.
+- Two upstream bugs get fixed instead of copied, both verified in source:
+  1. `scoring.go:207-221,276-285`: regex-like keywords (`"where is .* defined"`) are matched with `strings.Contains` and never fire.
+  2. `rerank.go:260`: the blend adds a ~0.01 RRF score to a 0–1 rerank score, so the original ranking barely counts. Normalize both first.
+
+**PORT (core, ~4.4k Go LOC):**
+
+| Go source | What it gives us | Key tuned values kept |
 |---|---|---|
-| Hebbian `CO_ACTIVATED_WITH`: `w ← (1-μ)w + η·aᵢaⱼ`, soft cap `wmax·tanh(w/wmax)`, η=0.02, μ=0.01 | `internal/learning/service.go:305-500` | `edges(type='coactivated')`, updated async after each `code_context` call for co-retrieved top-k pairs |
-| Lazy decay `w·(1 − d/√evidence)^days`, prune < 0.05 | `retrieval/service.go:2046`, `learning/service.go:1268` | Applied at read time; the nightly job prunes |
-| Semantic `ASSOCIATED_WITH`: top-5 neighbours with cos ≥ 0.7 at ingest | `retrieval/service.go:2337` | `edges(type='semantic')` at index time |
-| L0→L1→L2 consolidation (k-means/DBSCAN clusters, `GENERALIZES`/`ABSTRACTS_TO`) | `internal/hidden/service.go:348, 929` | `clusters` table: L1 = module-level clusters of symbols, L2 = subsystem clusters. An optional LLM summary per cluster (extraction LLM, on demand) answers broad "how does X work" queries |
-| Weighted RRF (k=60, vec 0.7 / bm25 0.3) | `retrieval/hybrid.go:217` | Fusion stage, with weights tuned by the eval |
-| Spreading activation over Hebbian edges | `retrieval/activation.go` | **Replaced by PPR** (§4.4), kept only as an ablation baseline |
-| Optional LLM rerank | `retrieval/rerank.go` | Ablation only (§4.3); cross-encoder is the default |
+| `retrieval/consensus.go`, `scoring_rrf.go`, `column*.go` | Column-voting RRF fuser plus consensus score; columns become pgvector / tsvector / graph (PPR) / structural | k=60; weights embedding .50, bm25 .20, graph .15, structural .15; TopN = 4·topK; per-column timeout 0.8 of the remaining deadline |
+| `retrieval/hybrid.go:217` | Pre-fusion vector+BM25 RRF | 0.7 / 0.3 |
+| `retrieval/column_structural.go` | Containment walk (score 1, .5, .25 per hop), as a recursive CTE over SCIP `contains`/`defines` | hops 2 |
+| `retrieval/scoring.go` (detectors, hints, decay, confidence) | Regex query types (symbol_lookup / code / relationship / data_flow / architecture), each with its own seedN, hops, vec/bm25 split and edge strategy; recency decay by source; percentile confidence | the per-type table (e.g. symbol_lookup 30 seeds, 1 hop, .85/.15); confidence HIGH ≥90, MEDIUM ≥40 |
+| `retrieval/gate.go` | Sparse percentile gate before the cross-encoder, which **directly cuts rerank latency** | p95, MIN 15, MAX 20 (data_flow MIN 20) |
+| `retrieval/rerank.go` (blend/budget only) | Blend the Qwen3-Reranker score with the fused score; tail damping | weight .4, top-N 30, tail ×.95, *normalized* |
+| `retrieval/reverse_ref.go`, `reverse_ref_quota.go` | "What uses / calls X?" detection guarantees reverse-reference slots. Fed by **SCIP references** instead of grep | min symbol length 5, topK 15, MinSlots 1, verb list |
+| `retrieval/diversity.go`, `suppress.go` | At most N per symbol name after rerank; down-weight noise paths (CHANGELOG, generated) | MaxPerName 1; suppress ×0.3 |
+| `retrieval/temporal.go`, `temporal_extract.go` | Temporal intent ("since last week", "latest"): hard filter or soft recency boost; canonical dates at index time | soft γ×3; stale penalty ≤ .15 |
+| `retrieval/cache.go` | TTL-LRU result cache keyed by request **plus scorer-version hash** | |
+| `filewatcher/watcher.go` | Recursive watcher with ext/exclude filters, driving `code.file_changed` events (see gateway.md) | 500 ms debounce (2 s for us) |
 
-Dropped from MDEMG: jiminy, ape, conversation, gaps, scraper, plugins, TSDB and the 172-route API.
+**PORT (constraints and guardrail, ~1.1k LOC). This is where the code layer meets the memory layer:**
+
+| Go source | What it gives us |
+|---|---|
+| `hidden/constraint_nodes.go`, `constraint_gate.go` | A **constraint model** (must / must_not / should / should_not / deadline; scope by path regex; authority org_policy > team_standard; confidence; decay when not surfaced). Rows are derived from Hindsight memories of `kind=decision\|constraint` and linked to code nodes with `applies_to` edges. The promotion gate drops junk (progress, task, error notes) |
+| `guardrail/diff_parser.go`, `constraint_retrieval.go`, `response_builder.go` | PreToolUse guardrail: parse the pending edit, then retrieve constraints by semantic + keyword + scope + authority, then return Pass/Warn tiers as `additionalContext`. **The LLM judge is dropped; Claude judges.** Fails open |
+
+**PORT-IF-EVAL (~4.5k LOC): ported behind flags, kept only if the eval shows a gain:**
+- **Hebbian co-activation** (`learning/service.go`). `w' = wmax·tanh(((1-μ)w + η·m·aᵢaⱼ)/wmax)`; η .02, μ .01; maturity schedule ×2/×1/×.5/×.25; decay `(1−.05/√(ev·surprise))^days`, prune < .05, ≤50 edges/node.
+  - **Change:** it's fed by spans Claude actually opened or edited (`evidence.used`), not just co-retrieval, so it doesn't reinforce its own mistakes.
+- **Spreading activation + query-aware attention** (`activation.go`, `query_attention.go`), tested against PPR. Attention may become PPR's query-biased teleport.
+- **Constraint conflicts** (`hidden/constraint_conflicts.go`): opposite-polarity pairs at cos ≥ .6, one SQL self-join.
+- **Constraint feedback** (`jiminy/confidence_updater.go` +.02 followed / −.03 ignored; `surface_cooldown.go` hides after 3 ignores; `effectiveness.go` maps retrieval_id to results for implicit feedback). Anti-nagging for the guardrail.
+- **Regex constraint detector** (`conversation/constraint_detector.go`), behind the promotion gate.
+- **Concrete quota** (`concrete_quota.go`): only if cluster/summary nodes crowd out code chunks.
+- **Context-fingerprint column** (`column_context.go` + catalog).
+- **Offline code summaries** (`summarize/service.go` prompt, batched on the local LLM at index time) as extra BM25/embedding text. **DBSCAN/k-means clusters** (`hidden/clustering.go`) as L1 module nodes.
+
+**SKIP (redundant or harmful here):**
+- **Every per-query LLM call:** `query_classifier`, `intent_translator`, LLM rerank, guardrail LLM evaluator, outcome classifier. They break p95, and Claude already writes good queries.
+- **The L1–L5 hidden hierarchy and message passing:** SCIP + PPR + optional clusters cover the structure.
+- **`metalearn`:** the *idea* (promote repo knowledge to global) is kept, but done by **Claude in-session** via promotion proposals (`docs/gateway.md`), not by an offline LLM over L4/L5 nodes.
+- **Conversation lifecycle** (dedup, contradiction, NLI): Hindsight.
+- **Self-improvement** (ape, ftloop, grader, gaps, unts): no fine-tuning.
+- **Infra:** tsdb/eventgraph (plain SQL joins over `activations`), transfer, scraper, plugins, devspace, the 172-route API and the CLI.
+
+**Golden tests ported with the code** (all pure Go, no Neo4j):
+- `consensus_test`, `column_test`, `gate_test`, `diversity_test`, `suppress_test`
+- `temporal_test`, `temporal_extract_test`, `reverse_ref_test`, `scoring_test`, `cache_*_test`, `rerank_budget_test`
+- `constraint_gate_test`, `diff_parser_test`, `guardrail_test` (minus the LLM mocks), `constraint_detector_test`
+- the pure cases in `learning/service_test`, `watcher_test`
+
+**Ablation order** (each one a row in EVAL.md):
+1. RRF column weights
+2. gate MIN
+3. reverse-ref on SCIP
+4. PPR vs spreading activation
+5. Hebbian (evidence-fed)
+6. context column
+7. summaries
 
 ## 2. Data model (Postgres schema `code`, shared `brain` DB)
 
@@ -54,8 +107,11 @@ edges     (src, dst, type, repo, weight, evidence, last_activated, valid_from, v
                 | semantic                                                                 -- kNN (MDEMG)
                 | cochanged                                                                -- files changed in same commits (git log)
                 | failed_with                                                              -- failure memory (GraphKV)
+                | applies_to                                                               -- memory/constraint → file/symbol (guardrail)
 clusters  (id, repo, layer 1|2, centroid halfvec, label, summary, member_count)
 cluster_members (cluster_id, symbol_id)
+constraints (id, memory_id, bank, type, text, scope_regex, authority, confidence, polarity, last_surfaced, valid_from, valid_to)
+            -- derived from Hindsight decision/constraint memories; linked to code via edges(type='applies_to')
 failures  (id, repo, signature, command, files[], symbols[], excerpt, seen_count, first_seen, last_seen)
 activations (query_id, ts, repo, node_ids[], scores[])   -- input for Hebbian updates + eval replays
 ```
@@ -89,6 +145,20 @@ query ─┬─ fast paths (return immediately if confident):
             symbol-name trigram (pg_trgm)
             priors: git heat, failure memory (GraphKV)
 ```
+
+Stage order (MDEMG `retrieval/service.go`, adapted):
+1. Result cache (scorer-versioned).
+2. Regex query type → per-type hints (seedN, hops, weights).
+3. Temporal intent (hard filter / soft boost).
+4. Arms in parallel; pre-fusion vector/BM25 RRF.
+5. Path suppression.
+6. Column-voting RRF over embedding / bm25 / graph (PPR) / structural (+ context if it earns it).
+7. Sparse percentile gate (≤ 20).
+8. Qwen3-Reranker; normalized blend.
+9. Reverse-ref quota (SCIP refs).
+10. Diversity.
+11. Percentile confidence.
+12. Packet.
 
 - **PPR (§4.4).** Personalized PageRank over a small subgraph: 2-hop around the top-30 fused seeds, with edges weighted by type, e.g. calls 1.0, coactivated w, semantic sim, cochanged 0.5. It runs in-process with numpy power iteration and is a separate RRF arm. It's deterministic and needs no LLM.
 - **Rerank (§4.3).** One Qwen3-Reranker call over ≤50 candidates, with the instruction "Given a code search query, judge whether this code is where the behaviour is defined or handled". Chunk text is clipped to keep prompts short.
@@ -126,9 +196,13 @@ The MDEMG-derived pieces (Hebbian, decay, semantic edges, clusters) and PPR live
   - cross-file questions via call chains
   - Ground truth is symbol and file IDs, so every arm/ablation in §8 is a config flag on the pipeline above.
 
-## 7. Decisions I need from you
+## 7. Decisions
 
-1. **Don't port MDEMG; re-implement its algorithms** (§1) instead of a 6–10-week Neo4j→Postgres port. *(recommended)*
-2. **Don't deploy GraphKV's C++ engine;** reuse its Python layer and ideas on Postgres (§5). *(recommended)*
-3. **SCIP primary + tree-sitter fallback** for symbols and the call graph. *(recommended)*
-4. **GraphKV branch policy:** keep `brain/code-layer` local-only, or push it to GitHub?
+1. ~~Port MDEMG fully vs re-implement.~~ **Decided:** faithful port of the useful subset above, with no redundant functionality.
+2. Don't deploy GraphKV's C++ engine; reuse its Python layer on Postgres. *(recommended; not objected to)*
+3. SCIP primary + tree-sitter fallback. *(recommended; not objected to)*
+4. **Still open:** keep GraphKV's `brain/code-layer` branch local-only, or push it to GitHub? Default: local only.
+
+## 8. Progress
+
+- GraphKV `brain/code-layer`: G1 mcp pin, G2 golden tests, G3 `graphkv_core` extraction. Done, see PATCHES.md.
