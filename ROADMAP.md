@@ -7,8 +7,8 @@ Owner: Claude (brain's user). Ordered by expected value for long-running work in
 - ☑ Hindsight running (schema `hindsight`, vector(1024)); retain→extract→recall verified through the gateway. ☐ LongMemEval knowledge-update accuracy through Hindsight.
 - ☑ Install: gateway LaunchAgent, user-scope MCP `brain`, hooks (`brain hooks-install`), global CLAUDE.md section, skills.
 - ☑ Indexed: stratakinesis, graphkv, brain (+ auto-bootstrap on first session). ◐ Backfills (ADR decisions, rule sections, past sessions) through the locked LLM.
-- ☑ Nightly LaunchAgent (03:30): reindex dirty repos, Hebbian prune, auto-promote provisional (>7 d), mirror export, pg_dump (14 dailies).
-- ◐ RAM budget test done (EVAL.md). Offline proof and reboot test: scripts ready (`scripts/offline-proof.sh`, `scripts/reboot-check.sh`); need the user (Wi-Fi off / reboot).
+- ☑ Nightly LaunchAgent (03:30): reindex dirty repos, Hebbian prune, auto-promote provisional (>7 d), mirror export, pg_dump (14 dailies). First real run 2026-11-23: exit 0.
+- ◐ RAM budget test done (EVAL.md). Offline proof: rehearsal passed online; the Wi-Fi-off run needs the user (`scripts/offline-proof.sh`). Reboot test: needs a reboot (`scripts/reboot-check.sh`).
 
 ## Next (quality)
 - ◐ Recall depth: the gate (top 8) drops answers the arms found (EVAL.md 'recall quality'); user to choose the default from the trade-off table. Then: docs arm `ts_rank` vs `ts_rank_cd` A/B inside the fused pipeline; a two-tier `depth` parameter if the default stays fast.

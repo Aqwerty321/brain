@@ -12,7 +12,7 @@ All of it is on this Mac, bound to 127.0.0.1, and started by launchd.
 | oMLX | 8000 | `com.brain.omlx` | Embedder and reranker (both pinned). The extraction LLM loads on demand and unloads after 5 min idle |
 | Hindsight | 8888 | `com.brain.hindsight` | Memory banks `global` and `repo-<slug>`. Fact extraction and consolidation run on the local LLM |
 | brain gateway | 7777 | `com.brain.gateway` | One MCP server (8 tools), hook endpoints and the event worker. Token-guarded; DNS-rebinding protection |
-| nightly | (none) | `com.brain.nightly` | Runs at 03:30: reindex, Hebbian prune, auto-promote provisional memories older than 7 days, mirror, `pg_dump` (14 kept) |
+| nightly | (none) | `com.brain.nightly` | Runs at 03:30: reindex, Hebbian prune, auto-promote provisional memories older than 7 days, mirror, `pg_dump` (14 kept). First run, 2026-11-23 03:30: exit 0; reindexed brain (14 files); mirror committed (28 memories, 2,339 learned links); backup 74 MB |
 
 **Claude Code integration:**
 - the MCP server `brain`, at user scope plus a local-scope entry per repo;
@@ -145,6 +145,8 @@ During the peak, macOS memory pressure touched "warn" once (the stack plus your 
    ~/brain/scripts/offline-proof.sh
    ```
    It restarts everything offline, exercises every layer over MCP (including a local-LLM extraction), runs the tests, and fails on any non-loopback socket. Turn Wi-Fi back on and tell me; I'll read the log in `~/Library/Logs/brain/`.
+
+   A rehearsal with the network on passed every step: all services healthy 11 s after a full restart; doctor; 65/65 tests; recall, `code_context` and retain → local extraction (15 s) → forget over MCP; no brain process holding a non-loopback socket. Only the Wi-Fi-off run proves the rest.
 3. **Reboot test.** Reboot, log in, and open a Claude Code session in `~/brain`. I'll run `scripts/reboot-check.sh`, which checks that every service came back by itself.
 4. **Review memories** with `brain review`.
    - 27 provisional memories: backfilled ADRs, rules, profiles and 2 sessions. Unless you reject any, they auto-promote after 7 days.
