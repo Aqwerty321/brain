@@ -65,7 +65,8 @@ def cmd_add_repo(a) -> int:
         print(f"memory bank not created (Hindsight down?): {e}")
     if not a.no_mcp:
         _claude("mcp", "remove", "-s", "local", "brain", cwd=root)
-        r = _claude("mcp", "add", "-s", "local", "-t", "http", "brain", GATEWAY_URL, "-H", f"X-Brain-Repo: {slug}", cwd=root)
+        r = _claude("mcp", "add", "-s", "local", "-t", "http", "brain", GATEWAY_URL, "-H", f"X-Brain-Repo: {slug}",
+                    "-H", f"Authorization: Bearer {_token()}", cwd=root)
         print(("registered local-scope MCP 'brain' for " + str(root)) if r.returncode == 0 else f"mcp add failed: {r.stderr.strip()}")
     return 0
 
@@ -154,9 +155,14 @@ def cmd_review(a) -> int:
     return 0
 
 
+def _token() -> str:
+    from .db import secrets
+    return secrets()["BRAIN_TOKEN"]
+
+
 def cmd_mcp_install(_a) -> int:
     _claude("mcp", "remove", "-s", "user", "brain")
-    r = _claude("mcp", "add", "-s", "user", "-t", "http", "brain", GATEWAY_URL)
+    r = _claude("mcp", "add", "-s", "user", "-t", "http", "brain", GATEWAY_URL, "-H", f"Authorization: Bearer {_token()}")
     print("registered user-scope MCP 'brain' (global bank)" if r.returncode == 0 else f"failed: {r.stderr.strip()}")
     return r.returncode
 
@@ -164,7 +170,7 @@ def cmd_mcp_install(_a) -> int:
 def brain_hooks() -> dict:
     """Command hooks (curl -> gateway); always exit 0 (fail open), short timeouts."""
     def h(event: str, timeout: int) -> dict:
-        cmd = f"curl -s -m {max(1, timeout - 1)} --data-binary @- {HOOK_URL}/{event} || true"
+        cmd = f"curl -s -m {max(1, timeout - 1)} -H 'X-Brain-Token: {_token()}' --data-binary @- {HOOK_URL}/{event} || true"
         return {"type": "command", "command": cmd, "timeout": timeout}
     return {
         "SessionStart": [{"hooks": [h("session-start", 5)]}],

@@ -603,11 +603,47 @@ async def health(_request: Request) -> Response:
     return JSONResponse({"ok": True, "memory": await STATE["memory"].healthy() if "memory" in STATE else False})
 
 
+class Guard:
+    """ASGI guard for every endpoint except GET /health:
+    - per-install token (X-Brain-Token or Authorization: Bearer) from config/secrets.env BRAIN_TOKEN;
+    - no browser Origin header (browsers always send Origin on cross-site POSTs; curl and Claude Code's
+      HTTP client do not), which blocks CSRF from web pages to 127.0.0.1;
+    - Host must be loopback:port (DNS-rebinding defence)."""
+
+    def __init__(self, app, token: str, port: int):
+        self.app, self.token = app, token.encode()
+        self.hosts = {f"127.0.0.1:{port}".encode(), f"localhost:{port}".encode()}
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or (scope["path"] == "/health" and scope["method"] == "GET"):
+            return await self.app(scope, receive, send)
+        h = dict(scope.get("headers") or [])
+        tok = h.get(b"x-brain-token") or (h.get(b"authorization") or b"").removeprefix(b"Bearer ")
+        reason = None
+        if h.get(b"origin"):
+            reason = "browser origin not allowed"
+        elif h.get(b"host") not in self.hosts:
+            reason = "host not allowed"
+        elif not tok or not __import__("hmac").compare_digest(tok, self.token):
+            reason = "missing or bad token"
+        if reason:
+            log.warning("guard rejected %s %s: %s", scope["method"], scope["path"], reason)
+            body = json.dumps({"error": reason}).encode()
+            await send({"type": "http.response.start", "status": 403, "headers": [(b"content-type", b"application/json")]})
+            await send({"type": "http.response.body", "body": body})
+            return
+        return await self.app(scope, receive, send)
+
+
 def main() -> None:
     import uvicorn
+    from mcp.server.transport_security import TransportSecuritySettings
+    from .db import secrets
     logging.basicConfig(level=os.getenv("BRAIN_LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
-    app = mcp.streamable_http_app(host="127.0.0.1")
-    uvicorn.run(app, host="127.0.0.1", port=int(os.getenv("BRAIN_PORT", "7777")), log_level="warning", access_log=False)
+    port = int(os.getenv("BRAIN_PORT", "7777"))
+    app = mcp.streamable_http_app(host="127.0.0.1", transport_security=TransportSecuritySettings(
+        enable_dns_rebinding_protection=True, allowed_hosts=[f"127.0.0.1:{port}", f"localhost:{port}"], allowed_origins=[]))
+    uvicorn.run(Guard(app, secrets()["BRAIN_TOKEN"], port), host="127.0.0.1", port=port, log_level="warning", access_log=False)
 
 
 if __name__ == "__main__":

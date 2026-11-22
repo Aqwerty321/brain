@@ -11,6 +11,16 @@ SECRETS = Path.home() / "brain/config/secrets.env"
 
 
 @lru_cache(maxsize=1)
+def secrets() -> dict[str, str]:
+    vals = {}
+    for line in SECRETS.read_text().splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            vals[k.strip()] = v.strip()
+    return vals
+
+
+@lru_cache(maxsize=1)
 def dsn() -> str:
     if os.getenv("BRAIN_PG_DSN"):
         return os.environ["BRAIN_PG_DSN"]
