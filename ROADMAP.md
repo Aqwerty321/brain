@@ -21,6 +21,9 @@ Owner: Claude (brain's user). Ordered by expected value for long-running work in
 - ☐ Docs eval (~50 q over 3–5 long docs) and LLM node summaries (local model, batched, on demand).
 
 ## Later (capabilities)
+- ☐ Job lease + memory-pressure gate (kern.memorystatus_vm_pressure_level normal) for bootstrap/backfill/nightly; reconciler on gateway start (ai-stack idea).
+- ☐ gitleaks in the commit gate (fallback: built-in redaction patterns).
+- ☐ doctor: hook matchers vs `claude mcp list` tool names; index staleness (`git rev-list --count SHA..HEAD` + dirty hash); backup age + restore test; review queue size.
 - ☐ Session evidence bundle (CRE `ThreadSession`): reference already-served evidence instead of resending; MUST reset on PreCompact (content leaves context) → conservative: clear on any compaction in the repo.
 - ☐ `brain eval` CLI + weekly self-eval job writing EVAL.md rows automatically.
 - ☐ Other languages: scip-typescript / scip-go / scip-clang / rust-analyzer per repo; tree-sitter fallback.

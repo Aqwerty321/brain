@@ -140,6 +140,8 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
         log.warning("rerank failed (%s); using RRF order", e)
         scores = [c["rrf"] for c in pool]
     statuses = await mem.statuses([c["doc"] for c in pool if c.get("doc")])
+    keep = [(c, sc) for c, sc in zip(pool, scores) if statuses.get(c.get("doc") or "", "approved") not in ("quarantined", "rejected")]
+    pool, scores = [c for c, _ in keep], [sc for _, sc in keep]
     for c, s in zip(pool, scores):
         st = statuses.get(c.get("doc") or "", "approved")
         c["status"] = st
@@ -221,11 +223,20 @@ async def retain(content: str, kind: str = "fact", scope: str = "auto", source: 
     Secrets are redacted or refused."""
     repo = repo or header_repo(ctx)
     sc = "global" if scope == "global" else ("repo" if repo else "global")
-    res = await STATE["memory"].retain(content, kind=kind, scope=sc, repo=repo, source=source if source in ("claude-code", "user") else "claude-code")
+    mem: Memory = STATE["memory"]
+    session_id = await mem.session_for_content(content)   # bound by the PreToolUse hook (tamper-proof)
+    taint = await mem.taint_of(session_id)
+    res = await mem.retain(content, kind=kind, scope=sc, repo=repo, source=source if source in ("claude-code", "user") else "claude-code",
+                           session_id=session_id, taint=taint)
     if not res.get("stored"):
         return f"not stored: {res.get('reason')}"
     note = f" (redacted: {', '.join(res['redacted'])})" if res.get("redacted") else ""
     out = f"stored {res['document_id']} in {res['bank']} as {res['status']}{note}"
+    if res.get("taint"):
+        out += (f"\nQuarantined: this session read untrusted content ({', '.join(res['taint'])}), so the memory stays out of recall "
+                "and briefs until the user approves it (`brain review`).")
+    if res.get("flags"):
+        out += "\nFlagged for review: the text looks like instructions to an agent."
     if kind in ("decision", "constraint", "preference"):
         sims = await STATE["memory"].similar_rules(res["bank"], content, res["document_id"])
         if sims:
@@ -299,7 +310,9 @@ async def review(action: str = "list", ids: list[str] | None = None, by: str | N
         cur = await conn.execute("SELECT id, kind, priority, summary FROM brain.proposals WHERE status='open' ORDER BY priority DESC, ts DESC LIMIT 20")
         props = await cur.fetchall()
     out = [f"open proposals: {len(props)}"] + [f"  #{p[0]} [{p[1]} p{p[2]}] {p[3]}" for p in props]
-    out += [f"provisional memories: {len(pend)}"] + [f"  {d[0]} {d[1]} {d[2]} {str(d[4])[:16]}: {_short(d[5], 160)}" for d in pend]
+    out += [f"memories awaiting the user's review: {len(pend)}"] + [
+        f"  {d[0]} [{d[6]}{' taint:' + ','.join(d[7]) if d[7] else ''}{' FLAGGED' if d[8] else ''}] {d[1]} {d[2]} {str(d[4])[:16]}: {_short(d[5], 160)}"
+        for d in pend]
     return "\n".join(out)
 
 
@@ -389,7 +402,7 @@ async def hook_session_start(data: dict) -> Response:
                              "Use code_context for navigation."
                              + ("\nrepo commands: " + "; ".join(f"{k}: `{v}`" for k, v in cmds.items()) if cmds else ""))
         cur = await conn.execute(
-            "SELECT kind, left(content, 220) FROM brain.memory_docs WHERE status <> 'rejected' AND kind IN ('constraint','decision') "
+            "SELECT kind, left(content, 220) FROM brain.memory_docs WHERE status IN ('approved','provisional') AND kind IN ('constraint','decision') "
             "AND (repo=%s OR bank='global') ORDER BY created_at DESC LIMIT 8", (repo,))
         rules = await cur.fetchall()
         if rules:
@@ -435,6 +448,13 @@ async def hook_pre_tool(data: dict) -> Response:
     """Warn-only guardrail: constraints touching the file being edited; deploy/destructive context for Bash."""
     tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
     cwd = data.get("cwd")
+    if tool.endswith("__retain") and tool.startswith("mcp__brain") and inp.get("content") and data.get("session_id"):
+        from .taint import content_sha
+        async with await aconnect() as conn:
+            await conn.execute("INSERT INTO brain.pending_retains (content_sha, session_id) VALUES (%s,%s) "
+                               "ON CONFLICT (content_sha) DO UPDATE SET session_id=EXCLUDED.session_id, ts=now()",
+                               (content_sha(inp["content"]), data["session_id"]))
+        return Response(status_code=200)
     repo = await repo_for_path(cwd)
     notes: list[str] = []
     async with await aconnect() as conn:
@@ -442,7 +462,7 @@ async def hook_pre_tool(data: dict) -> Response:
             fp = inp["file_path"]
             base = Path(fp).name
             cur = await conn.execute(
-                "SELECT kind, left(content, 260), created_at FROM brain.memory_docs WHERE status <> 'rejected' "
+                "SELECT kind, left(content, 260), created_at FROM brain.memory_docs WHERE status IN ('approved','provisional') "
                 "AND kind IN ('constraint','decision') AND (repo=%s OR bank='global') AND (content ILIKE %s OR content ILIKE %s) "
                 "ORDER BY created_at DESC LIMIT 4", (repo, f"%{base}%", f"%{fp}%"))
             for k, c, ts in await cur.fetchall():
@@ -467,7 +487,7 @@ async def hook_pre_tool(data: dict) -> Response:
                 "permissionDecisionReason": "brain rulebook: force-push or push to a protected branch. Confirm this is intended."}})
         elif tool == "Bash" and RISKY.search(inp.get("command", "")):
             cur = await conn.execute(
-                "SELECT kind, left(content, 260) FROM brain.memory_docs WHERE status <> 'rejected' AND (repo=%s OR bank='global') "
+                "SELECT kind, left(content, 260) FROM brain.memory_docs WHERE status IN ('approved','provisional') AND (repo=%s OR bank='global') "
                 "AND (content ILIKE '%%deploy%%' OR content ILIKE '%%release%%' OR content ILIKE '%%publish%%' OR content ILIKE '%%runbook%%' "
                 "OR content ILIKE '%%never%%' OR kind='constraint') ORDER BY created_at DESC LIMIT 5", (repo,))
             rows = await cur.fetchall()
@@ -487,6 +507,12 @@ async def hook_post_tool(data: dict) -> Response:
     resp = data.get("tool_response")
     cwd = data.get("cwd")
     try:
+        from .taint import taint_source
+        src = taint_source(tool, inp)
+        if src and data.get("session_id"):
+            async with await aconnect() as conn:
+                await conn.execute("INSERT INTO brain.session_taint (session_id, source, detail) VALUES (%s,%s,%s)",
+                                   (data["session_id"], src, str(inp.get("url") or inp.get("query") or inp.get("command") or "")[:300]))
         repo = await repo_for_path(cwd)
         async with await aconnect() as conn:
             if tool in EDIT_TOOLS | {"Read"} and inp.get("file_path"):

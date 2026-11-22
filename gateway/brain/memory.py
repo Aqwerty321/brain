@@ -48,7 +48,7 @@ class Memory:
     # ------------------------------------------------------------------ write path
     async def retain(self, content: str, *, kind: str, scope: str, repo: str | None, source: str,
                      session_id: str | None = None, context: str | None = None, timestamp: str | None = None,
-                     initial_status: str | None = None) -> dict:
+                     initial_status: str | None = None, taint: list[str] | None = None) -> dict:
         if kind not in KINDS:
             raise ValueError(f"kind must be one of {KINDS}")
         clean, found = redact(content)
@@ -67,17 +67,20 @@ class Memory:
         }
         r = await self.http.post(f"/v1/default/banks/{bank}/memories", json={"items": [item], "async": True})
         r.raise_for_status()
-        status = initial_status or ("approved" if source == "user" else "provisional")
+        from .taint import instruction_flags
+        flags = instruction_flags(content)
+        status = initial_status or ("quarantined" if taint else ("approved" if source == "user" else "provisional"))
         async with await aconnect() as conn:
             await conn.execute(
-                """INSERT INTO brain.memory_docs (document_id, bank, repo, kind, source, status, content, redactions, session_id)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (doc_id, bank, repo, kind, source, status, clean, found, session_id))
+                """INSERT INTO brain.memory_docs (document_id, bank, repo, kind, source, status, content, redactions, session_id, taint, flags)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (doc_id, bank, repo, kind, source, status, clean, found, session_id, taint or [], flags))
             await conn.execute(
                 "INSERT INTO brain.events (kind, scope, session_id, payload) VALUES ('memory.retained', %s, %s, %s::jsonb)",
                 (bank, session_id, json.dumps({"document_id": doc_id, "kind": kind, "repo": repo})))
             await conn.execute("NOTIFY brain_events")
-        return {"stored": True, "document_id": doc_id, "bank": bank, "status": status, "redacted": found}
+        return {"stored": True, "document_id": doc_id, "bank": bank, "status": status, "redacted": found, "flags": flags,
+                "taint": taint or []}
 
     # ------------------------------------------------------------------ read path
     async def recall(self, bank: str, query: str, max_tokens: int = 4096, budget: str = "mid") -> list[dict]:
@@ -144,6 +147,21 @@ class Memory:
                 break
         return out
 
+    async def taint_of(self, session_id: str | None) -> list[str]:
+        if not session_id:
+            return []
+        async with await aconnect() as conn:
+            cur = await conn.execute("SELECT DISTINCT source FROM brain.session_taint WHERE session_id=%s", (session_id,))
+            return [r[0] for r in await cur.fetchall()]
+
+    async def session_for_content(self, content: str) -> str | None:
+        from .taint import content_sha
+        async with await aconnect() as conn:
+            cur = await conn.execute("SELECT session_id FROM brain.pending_retains WHERE content_sha=%s AND ts > now() - interval '5 minutes'",
+                                     (content_sha(content),))
+            row = await cur.fetchone()
+        return row[0] if row else None
+
     async def supersede(self, old_ids: list[str], new_id: str, by: str = "claude-code") -> str:
         async with await aconnect() as conn:
             cur = await conn.execute(
@@ -156,8 +174,8 @@ class Memory:
     async def pending(self, limit: int = 30) -> list[tuple]:
         async with await aconnect() as conn:
             cur = await conn.execute(
-                """SELECT document_id, bank, kind, source, created_at, left(content, 300) FROM brain.memory_docs
-                   WHERE status='provisional' ORDER BY created_at DESC LIMIT %s""", (limit,))
+                """SELECT document_id, bank, kind, source, created_at, left(content, 300), status, taint, flags FROM brain.memory_docs
+                   WHERE status IN ('provisional','quarantined') ORDER BY (status='quarantined') DESC, created_at DESC LIMIT %s""", (limit,))
             return await cur.fetchall()
 
     async def decide(self, document_id: str, approve: bool, by: str = "user") -> str:

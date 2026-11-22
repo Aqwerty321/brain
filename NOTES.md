@@ -135,3 +135,26 @@ All forks stay on upstream `main` until a patch is needed; patches go on `brain/
 ## Measuring memory on Apple Silicon
 
 **RSS does not count MLX model weights.** MLX allocates them as Metal (`IOAccelerator`, graphics) memory. Measured 2026-11-22: oMLX with the 8B embedder and 4B reranker loaded showed **RSS 0.35 GB vs `phys_footprint` 8.41 GB** (7.35 GB IOAccelerator). Every RAM number in this project (`brain doctor`, bake-off footprints, budget tests) uses `footprint -p <pid>` summed over the process tree. The bake-off's per-model `model_footprint_gb` was footprint-based from the start; its early `omlx_peak_rss_gb` fields are invalid and ignored.
+
+## ai-stack critique (the user's repo, 2026-11-22): what was adopted and why
+
+Source: a subagent read ~30 files via `gh api`, read-only. Its findings were verified where they touch brain.
+
+**Adopted:**
+1. **Endpoint auth.** The "unauthenticated localhost HTTP is reachable from web pages" warning applied to brain's own `/hooks/*`: a plain POST works cross-site, and `session-end` read any `transcript_path`.
+   - Fixed: a per-install token, rejection of browser `Origin`, a loopback-only `Host`, and MCP DNS-rebinding protection.
+   - Tested: 403 for no token, browser Origin, or foreign Host.
+2. **Provenance taint instead of classifiers.** Sessions that read untrusted content (web, browser, external MCP reads, remote-fetching shell commands) are tainted. Their retains, session-end condensates and historic-session backfills are **quarantined**: kept for review, but out of recall, briefs, guardrail context and auto-promotion.
+   - The session binding is tamper-proof: the PreToolUse(retain) hook records the content hash with Claude Code's session id.
+   - Instruction-shaped text is flagged deterministically, as a review signal.
+3. **Deterministic gates with uniform verdicts** (Stop verification gate, commit secret deny, protected-push ask). These were already built and are validated by the critique.
+
+**Rejected:**
+- **Regex → classifier → warning injection guard.** Bypassed by all 14 probes: the regex caps what the classifier sees, the window budget can be exhausted, it runs too late, and it's advisory only.
+- **An always-on classifier with agent-editable labels.** It costs RAM, their own numbers show it's unreliable, and its labels can be poisoned.
+- **Writing config into repos; 0.0.0.0 binds; passwords in argv.**
+
+**Queued (ROADMAP):**
+- a job lease plus a memory-pressure gate (`kern.memorystatus_vm_pressure_level`) for heavy jobs;
+- gitleaks for the commit gate;
+- `doctor` checks: hook matchers vs `claude mcp list` tool names, index staleness via `git rev-list --count`, backup age with a restore test, review-queue size.

@@ -173,6 +173,29 @@ def transcript_dir(root: Path) -> Path:
     return CLAUDE_PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", str(root))
 
 
+def transcript_taint(path: Path) -> list[str]:
+    """Untrusted sources a past session read (same rules as the live hooks)."""
+    from .taint import taint_source
+    found: set[str] = set()
+    try:
+        with open(path, errors="replace") as fh:
+            for line in fh:
+                if '"tool_use"' not in line:
+                    continue
+                try:
+                    e = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                for b in (e.get("message") or {}).get("content") or []:
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        src = taint_source(b.get("name", ""), b.get("input") or {})
+                        if src:
+                            found.add(src)
+    except OSError:
+        pass
+    return sorted(found)
+
+
 def past_sessions(root: Path, max_sessions: int = 20) -> list[dict]:
     from .redact import redact
     from .transcript import condense
@@ -183,7 +206,8 @@ def past_sessions(root: Path, max_sessions: int = 20) -> list[dict]:
         if len(text) >= 400:
             ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(f.stat().st_mtime))
             out.append({"source": f"backfill:session:{f.stem[:12]}", "kind": "observation",
-                        "content": "Past Claude Code session summary (conversation only):\n" + text, "timestamp": ts})
+                        "content": "Past Claude Code session summary (conversation only):\n" + text, "timestamp": ts,
+                        "taint": transcript_taint(f)})
     return out
 
 

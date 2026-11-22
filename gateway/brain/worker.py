@@ -129,7 +129,7 @@ def retain_session(payload: dict, repo: str | None, session_id: str | None) -> b
                 raise RuntimeError("hindsight unavailable")
             return await m.retain("Session summary (conversation only):\n" + text, kind="observation",
                                   scope="repo" if repo else "global", repo=repo, source="hook:session-end",
-                                  session_id=session_id, context="session-end")
+                                  session_id=session_id, context="session-end", taint=await m.taint_of(session_id))
         finally:
             await m.close()
     res = _aio.run(go())
@@ -149,7 +149,8 @@ def retain_backfill(item: dict, repo: str | None) -> bool:
                 raise RuntimeError("hindsight unavailable")
             return await m.retain(item["content"], kind=item["kind"], scope="repo" if repo else "global", repo=repo,
                                   source=item["source"][:120], context=item["source"].split(":")[1] if ":" in item["source"] else None,
-                                  timestamp=item.get("timestamp"), initial_status="superseded" if item.get("superseded") else None)
+                                  timestamp=item.get("timestamp"), initial_status="superseded" if item.get("superseded") else None,
+                                  taint=item.get("taint"))
         finally:
             await m.close()
     return bool(_aio.run(go()).get("stored"))

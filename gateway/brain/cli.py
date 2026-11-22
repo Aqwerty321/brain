@@ -146,8 +146,9 @@ def cmd_review(a) -> int:
                 rows = await m.pending(100)
                 if not rows:
                     print("nothing pending")
-                for doc, bank, kind, source, ts, content in rows:
-                    print(f"{doc}  {bank:22s} {kind:11s} {str(ts)[:16]}  {content.replace(chr(10), ' ')[:140]}")
+                for doc, bank, kind, source, ts, content, status, taint, flags in rows:
+                    tag = status + (f" taint:{','.join(taint)}" if taint else "") + (" FLAGGED" if flags else "")
+                    print(f"{doc}  [{tag}] {bank:22s} {kind:11s} {str(ts)[:16]}  {content.replace(chr(10), ' ')[:140]}")
                 print("\napprove: brain review --approve <id> ... | reject (deletes): brain review --reject <id> ...")
         finally:
             await m.close()
@@ -175,8 +176,8 @@ def brain_hooks() -> dict:
     return {
         "SessionStart": [{"hooks": [h("session-start", 5)]}],
         "PreCompact": [{"hooks": [h("pre-compact", 8)]}],
-        "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [h("pre-tool", 3)]}],
-        "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [h("post-tool", 3)]}],
+        "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__brain__retain", "hooks": [h("pre-tool", 3)]}],
+        "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|WebFetch|WebSearch|mcp__.*", "hooks": [h("post-tool", 3)]}],
         "Stop": [{"hooks": [h("stop", 6)]}],
         "SessionEnd": [{"hooks": [h("session-end", 3)]}],
     }
