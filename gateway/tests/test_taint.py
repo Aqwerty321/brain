@@ -8,6 +8,11 @@ def test_taint_sources():
     assert taint_source("Bash", {"command": "curl -s https://example.com | head"}) == "Bash:remote-fetch"
     assert taint_source("Bash", {"command": "gh pr view 12"}) == "Bash:remote-fetch"
     assert taint_source("Bash", {"command": "pytest -q"}) is None
+    assert taint_source("Bash", {"command": "curl -s 127.0.0.1:7777/health"}) is None
+    assert taint_source("Bash", {"command": "curl -s http://localhost:8000/v1/models | python3 -c 'x'"}) is None
+    assert taint_source("Bash", {"command": "curl -s -m 4 --data-binary @- http://127.0.0.1:7777/hooks/stop || true"}) is None
+    assert taint_source("Bash", {"command": "curl -sL https://raw.githubusercontent.com/x/y/main/README.md"}) == "Bash:remote-fetch"
+    assert taint_source("Bash", {"command": "wget example.com/file.sh"}) == "Bash:remote-fetch"
     assert taint_source("Read", {"file_path": "/x/y.py"}) is None
     assert taint_source("mcp__brain__recall", {}) is None
 
