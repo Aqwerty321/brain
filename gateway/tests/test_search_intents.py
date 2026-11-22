@@ -1,0 +1,20 @@
+from brain.code.search import classify, identifiers
+
+
+def test_identifiers():
+    assert identifiers("What calls `Box2DBackend.new_shape`?") == ["Box2DBackend.new_shape"]
+    assert "Mesh.star" in identifiers("Mesh.star")
+    assert "validate_token" in identifiers("where is validate_token used")
+    assert identifiers("how do rigs get placed on the canvas") == []
+
+
+def test_classify_routes():
+    assert classify("What calls `PhysicsSystem.material_added`?") == "callers"
+    assert classify("where is `Mesh.star` used") == "callers"
+    assert classify("Where is `Simulation.restore` defined?") == "definition"
+    assert classify("TrebuchetRig") == "definition"
+    assert classify("what would break if I change `Mesh.star`?") == "impact"
+    assert classify("which tests cover PolygonShape") == "impact"
+    assert classify('File "strata/shapes/mesh.py", line 215, in star') == "trace"
+    assert classify("strata/sim/scene.py:103 raises KeyError") == "trace"
+    assert classify("Where is a polygon with fewer than three vertices rejected?") == "search"

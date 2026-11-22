@@ -43,7 +43,12 @@ class BM25Index:
         return cls(W, vocab, list(ids))
 
     def search(self, query: str, k: int = 100) -> list[tuple[str, float]]:
-        cols = sorted({self.vocab[t] for t in tokens(query) if t in self.vocab})
+        import os
+        qt = tokens(query)
+        if os.getenv("BRAIN_CODE_ALIASES") == "1":
+            from .text import expand_query_tokens
+            qt = expand_query_tokens(qt)
+        cols = sorted({self.vocab[t] for t in qt if t in self.vocab})
         if not cols:
             return []
         scores = np.asarray(self.W[:, cols].sum(axis=1)).ravel()

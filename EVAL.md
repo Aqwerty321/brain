@@ -28,4 +28,11 @@ Query types (code): `locate` (LLM, no identifiers), `handled` (LLM, "where is �
 | 2026-11-22 | ablation: v0 + char-gram (w 0.5) | 0.837 | 0.721 | 0.687 | — | 0.853 | 0.595 | — | — | 19.9 / 23.3 |
 | 2026-11-22 | ablation: bm25s + char-gram (w 0.3) | 0.843 | 0.730 | 0.697 | — | 0.853 | 0.622 | — | — | 23.2 / 29.3 |
 
+| 2026-11-22 | ablation: v0 + query alias expansion (cfg↔config, ctx↔context, … 55 pairs) | 0.843 | 0.722 | 0.688 | — | 0.885 | 0.568 | — | — | 7.7 / — |
+| 2026-11-22 | ablation: v0 + PPR arm w 0.2 / 0.35 / 0.5 (no rerank) | 0.856 / 0.869 / 0.843 | 0.699 / 0.681 / 0.663 | 0.653 / 0.625 / 0.612 | 0.967 / 0.961 / 0.948 | 0.902 / 0.902 / 0.869 | 0.595 / 0.649 / 0.595 | — | — | 18.6 / 24.9 |
+
+Route accuracy (intent router vs question type): 1.00 (153/153).
+Aliases: no effect on the synthetic set (its questions use no abbreviations): off by default; re-test on real usage.
+PPR: raises recall@10 (+0.026 at w 0.35, `handled` +0.08) but lowers MRR (graph neighbours outrank the direct hit). Kept off until re-tested *under the reranker*, where only pool recall matters.
+
 Verdict (2026-11-22): bm25s and char-gram TF-IDF (ideas from CRE-Knowledge-Engine) are within noise on this set (±1–2 of 153 queries); char-grams trade +2 `handled` for −2 `locate` at 2.3× latency. Default stays own BM25 + symbol; both arms kept behind `BRAIN_CODE_ARMS` for re-test on real-usage evals.
