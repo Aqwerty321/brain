@@ -84,6 +84,14 @@ All forks stay on upstream `main` until a patch is needed; patches go on `brain/
 - Hidden fetch: litellm's model-cost map is downloaded from GitHub in a thread. Set `LITELLM_LOCAL_MODEL_COST_MAP=True`.
 - Local mode handles text PDFs only (no OCR).
 
+## SCIP indexers (installed 2026-11-22 under ~/brain/tools)
+
+- scip-python 0.6.8 (npm), scip-clang 0.4.1 and the scip CLI v0.10.0 (GitHub release binaries, sha256-verified for scip).
+- **scip-python embeds the git commit as the package version in every symbol string,** so raw SCIP symbols are *not* stable across commits. `graphkv_core.scip_reader.stable_key()` normalises this.
+- scip-python leaves `SymbolInformation.kind` unspecified and `display_name` empty; kind is derived from the descriptor grammar. Function/class definitions do carry `enclosing_range` (full body).
+- Without the project's virtualenv, third-party imports are "unable to resolve" (external edges missing). Internal symbols, which are what the code layer needs, resolve fine.
+- stratakinesis: ~93 C/H files, of which 88 are vendored Box2D. scip-clang is set up but not needed for the first corpus.
+
 ## turbovec (1.1.2)
 
 - **`pg_turbovec` is not in the repo** and I couldn't verify that it exists. The §4.5 benchmark will compare in-process turbovec vs pgvector `halfvec` HNSW; that comparison is enough.
