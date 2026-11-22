@@ -11,7 +11,7 @@ Recon date: 2026-11-22. Machine: Apple M6, 24 GB, macOS 27.2.1, 821 GB free, Hom
 | mdemg | reh3376/mdemg | 6aec4736 | 2026-11-03 |
 | pageindex | VectifyAI/PageIndex | add6b17 (0.2.10) | 2026-11-21 |
 | turbovec | RyanCodrai/turbovec | c3b043b (1.1.2) | 2026-10-06 |
-| graphkv | (private, owner's) | — not cloned yet: no GitHub auth on this Mac | |
+| graphkv | Aqwerty321/GraphKV-Engine (default branch `master`) | 8bd7b2c | 2026-10-18 |
 
 All forks stay on upstream `main` until a patch is needed; patches go on `brain/<feature>` branches.
 
@@ -47,6 +47,24 @@ All forks stay on upstream `main` until a patch is needed; patches go on `brain/
 - Recall already does semantic + BM25 + graph + temporal → RRF(k=60) → cross-encoder → MMR → token budget.
 - No telemetry. OTEL is off by default. The tokenizer is bundled (no tiktoken download). The default `local` embedder/reranker download from HF; we use openai/cohere-compatible providers pointed at oMLX instead.
 - `@vectorize-io/hindsight-coding-agents`: defaults to **cloud** (`api.hindsight.vectorize.io`), **auto-updates via npm**, auto-seeds git history and spawns headless `claude -p` "codebase surveys". It also installs its own hooks and an MCP named `hindsight`. **Verdict: don't adopt.** It overlaps with brain-gateway hooks and has network-by-default behaviors. We may borrow ideas from its hook lifecycle.
+
+## GraphKV-Engine (owner's repo)
+
+- **GitHub reports the repo as public** (`isPrivate=false`), though the brief describes it as private. Check whether that's intended.
+- ~13k LOC in three parts:
+  - **C++26 engine.** Drogon WebSocket, Folly, USearch and Glaze. It parses SCIP into an immutable in-memory CSR graph, keeps a doc plane with dense+BM25+RRF, and emits OpenCode-shaped context packets.
+  - **Python MCP servers:**
+    - "Binary Star" (`server.py`, 2.3k LOC): rank_intent_targets, proof-carrying `edit_source_code` with `range_sha256`, Docker `execute_sandbox`, and failure memory.
+    - "Local Search" (`search_server.py`): reads `graphkv-out/` built by the pure-Python `tools/build_graphkv_artifacts.py`.
+  - **Rust "Warden" sidecar.** Uses NATS and a llama.cpp embedding endpoint.
+- **macOS fit:**
+  - The engine targets the NVIDIA TensorRT-LLM Docker image, with clang 22 and Folly. **Docker is not installed here.**
+  - The README's dense chunk vectors are "deterministic local projections" (not real embeddings). Real embeddings are listed as next-step tech debt.
+  - The default engine port **8888 collides with Hindsight's 8888**. It is configurable via `GRAPHKV_PORT`.
+- No external network calls at runtime. The only external URLs are git clones in `benchmarks/opencode_repo_trials.py`. `ingest_web_documentation` fetches only URLs the agent passes in.
+- **Implication for the merged code layer** (`docs/code-layer.md`, for your approval):
+  - The most valuable pieces to carry over are the **ideas and Python code**: SCIP-derived symbol/call graph, evidence ids plus `range_sha256` verifiable coordinates, intent→target ranking (lexical, git-heat, failure-memory, structural), and compact budgeted packets.
+  - The C++ arena (in-memory, NVIDIA/Docker-oriented) is less useful. Its role would be taken by Postgres tables + pgvector/turbovec, rather than running the C++ server as a separate always-on service.
 
 ## MDEMG
 
