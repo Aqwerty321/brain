@@ -141,7 +141,7 @@ def search_nodes(conn, query: str, repo: str | None, k: int = 15) -> list[tuple]
     """Full-text over node titles (A) + text (B), english stemming, OR of query terms; repo + global docs.
     Ranking: BRAIN_DOCS_RANK (EVAL.md 'recall'): ts_rank or ts_rank_cd, both with log-length normalisation."""
     import os
-    rank = DOCS_RANK.get(os.getenv("BRAIN_DOCS_RANK", "ts_rank_cd"), DOCS_RANK["ts_rank_cd"])
+    rank = DOCS_RANK.get(os.getenv("BRAIN_DOCS_RANK", "ts_rank"), DOCS_RANK["ts_rank"])
     return conn.execute(
         f"""SELECT d.id, n.node_id, d.title, n.title, coalesce(n.summary, n.lead), d.rel_path, n.start_line, n.end_line,
                   {rank} AS r, left(n.text, 1500)

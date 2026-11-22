@@ -174,4 +174,33 @@ Fusion: memory (Hindsight) ‖ code (lexical + symbol; no inner rerank, no dense
 | gate ≤ 12 × 500 | 345 | 367 | arms ≈ 110–135 ms, rerank ≈ 220 ms |
 | **gate ≤ 8 × 400** | **240** | **267** | rerank median 128 ms. **Meets p50 ≤ 300 / p95 ≤ 800** |
 
-Quality cost of the shallower rerank: to be measured on the memory (LongMemEval through Hindsight) and docs eval sets once populated (ROADMAP).
+## Recall quality (2026-11-23): the gate is the bottleneck
+
+`eval/brain_eval/recall_bench.py` on `eval/data/recall_stratakinesis.jsonl`: 27 questions answered by stratakinesis's own rules, docs and ADRs, after the full backfill (374 facts).
+- **Labels:** any-of answer keyphrases, each verified against the source files. Matching is on whitespace- and markdown-normalised text, so a paraphrased memory fact can still hit.
+- **Pipeline:** the real fused one: memory, code and docs arms, then RRF, the gate and one rerank.
+- **Ceiling:** the answer is somewhere in the arms' candidates (54 per query) for 26/27 questions (0.963). The miss is a vocabulary gap: "OpenGL" vs the docs' "GL".
+
+| Gate (max) × rerank chars, docs ranking | hit@1 | hit@3 | hit@5 | MRR |
+|---|---|---|---|---|
+| 8 × 400, prefix (before today) | 0.519 | 0.667 | 0.704 | 0.588 |
+| 8 × 400 + best passage, ts_rank_cd | 0.667 | 0.741 | 0.741 | 0.698 |
+| 8 × 400 + best passage, ts_rank | 0.667 | 0.778 | 0.815 | 0.730 |
+| 12 × 400, ts_rank | 0.704 | 0.815 | 0.852 | 0.767 |
+| **16 × 300, ts_rank** | **0.852** | 0.889 | 0.889 | **0.876** |
+| 24 × 300, ts_rank | 0.852 | 0.889 | 0.889 | 0.876 |
+| 30 × 400, ts_rank_cd | 0.815 | 0.852 | 0.889 | 0.846 |
+| 30 × 400, ts_rank | 0.815 | 0.889 | 0.926 | 0.861 |
+| **40 × 300, ts_rank** | **0.889** | 0.926 | 0.926 | **0.912** |
+| 50 × 300, ts_rank (≈ the master prompt's "top 50") | 0.852 | 0.926 | 0.926 | 0.893 |
+
+(The first row comes from the preliminary run, before the backfill finished.)
+
+**Adopted (quality-only, no latency cost):**
+- **Best-passage rerank input:** the window sharing the most query terms, not the first N chars.
+- **Docs arm `ts_rank`:** beat `ts_rank_cd` at both gates tested.
+- **Quarantined memories dropped before the gate.**
+- **Display:** docs hits show the matched passage.
+
+**Gate size:** the latency/quality trade-off, the user's call (master prompt §3). With 3 arms, a gate of 8 lets through only about each arm's top 2. Gate 16 is the step change: hit@1 0.67 → 0.85. Latency for each row: see the clean-latency table below (the sweep above ran while Hindsight consolidated on the same GPU, so its timings are not comparable).
+

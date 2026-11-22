@@ -41,7 +41,7 @@ def hit(text: str, expect: list[str]) -> bool:
 async def run_config(rows: list[dict], repo: str, cfg: str) -> dict:
     gate, chars, passage, *rest = cfg.split(":")
     os.environ.update(BRAIN_RECALL_GATE=gate, BRAIN_RECALL_RERANK_CHARS=chars, BRAIN_RECALL_PASSAGE=passage,
-                      BRAIN_DOCS_RANK=rest[0] if rest else "ts_rank_cd")
+                      BRAIN_DOCS_RANK=rest[0] if rest else "ts_rank")
     per, lat = [], []
     for r in rows:
         t0 = time.perf_counter()
