@@ -1,0 +1,36 @@
+# ROADMAP: brain's improvement queue
+
+Owner: Claude (brain's user). Ordered by expected value for long-running work in big codebases. Every item ships with an eval row (EVAL.md) or is reverted. Status: ☐ todo · ◐ in progress · ☑ done.
+
+## Now (bring-up)
+- ◐ Model bake-off → lock embedder/reranker/extraction LLM (RAM-measured), then pooling configs declared explicitly.
+- ☐ Start Hindsight (memory layer) on Postgres + oMLX; retain/recall/reflect smoke test; LongMemEval knowledge-update accuracy.
+- ☐ Install: gateway LaunchAgent, user-scope MCP `brain`, hooks (`brain hooks-install`), global CLAUDE.md section.
+- ☐ `brain add-repo` the user's repos (stratakinesis first, when ready), graphkv, brain itself.
+- ☐ Nightly LaunchAgent: reindex dirty repos, Hebbian prune, auto-promote provisional (>7 d), mirror export, pg_dump (14 dailies).
+- ☐ Offline proof (Wi-Fi off), reboot test, RAM budget test.
+
+## Next (quality)
+- ☐ Rerank stage in `code_context` (sparse gate p95/MIN 15/MAX 20 from MDEMG → Qwen3-Reranker → normalised blend), then re-test PPR as a pool-recall arm under rerank.
+- ☐ Real-usage eval: replay `brain.activations` + `brain.evidence_use` (what I actually opened/edited after each retrieval) as ground truth. Replaces the synthetic set over time.
+- ☐ Superseded memories: label selected/superseded (CRE pattern) + supersession proposals on retain; LongMemEval knowledge-update accuracy as the metric.
+- ☐ Query alias map for code (cfg↔config, ctx↔context, msg↔message, req/resp, err, impl, init, auth, db, idx, …), measured.
+- ☐ Impact intent: "impact of changing X" → bounded transitive callers + co-changed files + tests to run (minimal pytest node ids).
+- ☐ Templates over the code graph (CRE "prevalidated SQL" idea): subclasses of X, symbols in file, changed since <rev>, largest/most-called functions. No free-form SQL.
+- ☐ Layer status + per-hit contribution trace in every answer (partly done: `why`).
+- ☐ Docs eval (~50 q over 3–5 long docs) and LLM node summaries (local model, batched, on demand).
+
+## Later (capabilities)
+- ☐ Session evidence bundle (CRE `ThreadSession`): reference already-served evidence instead of resending; MUST reset on PreCompact (content leaves context) → conservative: clear on any compaction in the repo.
+- ☐ `brain eval` CLI + weekly self-eval job writing EVAL.md rows automatically.
+- ☐ Other languages: scip-typescript / scip-go / scip-clang / rust-analyzer per repo; tree-sitter fallback.
+- ☐ Coverage-based test mapping (pytest-cov contexts) for precise "tests that exercise X" (run in a snapshot, opt-in per repo).
+- ☐ turbovec vs pgvector halfvec benchmark when vectors exceed ~200k.
+- ☐ Guardrail anti-nag: MDEMG surface cooldown (3 ignores → quiet for the session), constraint confidence updates.
+- ☐ PDF docs via PageIndex flash mode (vendored), for specs/papers.
+
+## Decided against (with evidence)
+- bm25s instead of own BM25; char n-gram TF-IDF arm: within noise on code eval (EVAL.md 2026-11-22).
+- Porting MDEMG wholesale / running Neo4j: ~220k LOC, 443 Cypher sites; useful subset ported instead (docs/code-layer.md).
+- hindsight-coding-agents integration: cloud default, npm auto-update, background `claude -p` (NOTES.md).
+- MCP project-scope `.mcp.json` in repos: local scope gives the same override without touching the repo (NOTES.md).

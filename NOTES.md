@@ -110,3 +110,16 @@ All forks stay on upstream `main` until a patch is needed; patches go on `brain/
 - `zerank-2` HF metadata says apache-2.0. The model card text still needs reading before adoption (as you asked).
 - Extraction-LLM candidates current as of Nov 2026: `gemma-4-12B-it-qat-4bit`, `Qwen3.5-9B-4bit`, `Qwen3-14B-4bit`.
 - **Budget tension:** 4B-8bit embedder + 4B-8bit reranker ≈ 8.6 GB of weights. With Postgres + Hindsight + gateway, steady state will likely be ~10–11 GB, at or above the 10 GB cap, and a 12B-4bit LLM (~7 GB) would push the peak past 16 GB. The bake-off measures real RSS. The likely outcome is a 0.6B reranker or a 9B-class LLM; I'll show the trade-off table.
+
+## Claude Code integration (checked 2026-11-22, Claude Code 2.1.311)
+
+- **MCP scope:** `claude mcp add` supports `local` (default), `user` and `project`; precedence local > project > user. **Deviation from the prompt:** `brain add-repo` registers a **local-scope** `brain` entry (with `X-Brain-Repo: <slug>`) instead of writing `.mcp.json` into the repo. It's the same override behaviour, it adds no untracked file to the user's working tree, and there's no project-server approval prompt.
+- **Hooks:** command hooks calling `curl … http://127.0.0.1:7777/hooks/<event> || true`, which are fail-open, with short timeouts. The user already has `claudefx-signal` hooks on several events; `brain hooks-install` appends next to them, never edits foreign entries, and backs up `settings.json` first.
+- **PreCompact:** the hook's stdout becomes compaction instructions. The gateway also saves a deterministic working-state snapshot (from the transcript JSONL), which SessionStart(`compact`/`resume`) re-injects.
+- **No global `~/.claude/CLAUDE.md` existed.** The brain section is staged at `config/CLAUDE.global.md` and will be installed together with MCP and hooks.
+
+## Gateway decisions
+
+- **Rerank once.** Hindsight's reranker provider is set to `rrf`. `RecallRequest.rerank` is a *decision-model* option, not a cross-encoder switch, so the provider is the only way. The gateway runs the single Qwen3-Reranker pass across memory, code and docs.
+- **Governance:** one Hindsight document per retain. Reject means `DELETE /documents/{id}` (true delete); approve means a status change in `brain.memory_docs`.
+- **Postgres hardening:** SCRAM password auth on TCP (was `trust`), one role per service (`brain_hindsight`, `brain_gateway`), per-service schemas, `public` CREATE revoked. Unix-socket auth for the OS user is unchanged. The original `pg_hba.conf` is backed up next to it.
