@@ -430,11 +430,12 @@ async def hook_session_start(data: dict) -> Response:
                              "Use code_context for navigation."
                              + ("\nrepo commands: " + "; ".join(f"{k}: `{v}`" for k, v in cmds.items()) if cmds else ""))
         cur = await conn.execute(
-            "SELECT kind, left(content, 220) FROM brain.memory_docs WHERE status IN ('approved','provisional') AND kind IN ('constraint','decision') "
-            "AND (repo=%s OR bank='global') ORDER BY created_at DESC LIMIT 8", (repo,))
+            "SELECT kind, source, content FROM brain.memory_docs WHERE status IN ('approved','provisional') "
+            "AND kind IN ('constraint','decision') AND (repo=%s OR bank='global') ORDER BY created_at DESC LIMIT 80", (repo,))
         rules = await cur.fetchall()
         if rules:
-            parts.append("Standing decisions/constraints:\n" + "\n".join(f"  - [{k}] {c}" for k, c in rules))
+            from .brief import render
+            parts.append(render(rules))
         cur = await conn.execute("SELECT count(*) FROM brain.proposals WHERE status='open'")
         n = (await cur.fetchone())[0]
         if n:
