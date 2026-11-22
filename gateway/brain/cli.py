@@ -171,6 +171,7 @@ def brain_hooks() -> dict:
         "PreCompact": [{"hooks": [h("pre-compact", 8)]}],
         "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [h("pre-tool", 3)]}],
         "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [h("post-tool", 3)]}],
+        "Stop": [{"hooks": [h("stop", 6)]}],
         "SessionEnd": [{"hooks": [h("session-end", 3)]}],
     }
 

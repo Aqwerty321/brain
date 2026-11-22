@@ -420,6 +420,9 @@ async def hook_pre_compact(data: dict) -> Response:
 
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+TEST_CMD = re.compile(r"\b(pytest|py\.test|unittest|tox|nox|npm (run )?test|pnpm (run )?test|yarn test|vitest|jest|cargo test|go test|"
+                      r"make (test|check)|ctest|mvn test|gradle test|rspec|phpunit|swift test|bazel test|mix test)\b")
+CODE_FILE = re.compile(r"\.(py|pyi|ts|tsx|js|jsx|go|rs|c|cc|cpp|h|hpp|java|kt|rb|swift|cs|scala|sql|sh)$")
 RISKY = re.compile(
     r"\bgit\s+push\b.*(--force|-f\b|--mirror)|\bgit\s+push\b.*\b(main|master|release)\b|\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|"
     r"\b(npm|pnpm|yarn)\s+publish\b|\btwine\s+upload\b|\bcargo\s+publish\b|\bgh\s+release\s+create\b|"
@@ -446,6 +449,22 @@ async def hook_pre_tool(data: dict) -> Response:
                 notes.append(f"[{k} {str(ts)[:10]}] {c}")
             if notes:
                 notes.insert(0, f"brain guardrail: recorded constraints/decisions mention {base}:")
+        elif tool == "Bash" and re.search(r"\bgit\b[^|;&]*\bcommit\b", inp.get("command", "")):
+            import subprocess
+            from .redact import redact
+            diff = (await asyncio.to_thread(subprocess.run, ["git", "-C", cwd or ".", "diff", "--cached", "-U0", "--no-color"],
+                                            capture_output=True, text=True)).stdout
+            added = "\n".join(l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
+            _, kinds = redact(added)
+            if kinds:
+                files = sorted({l[6:] for l in diff.splitlines() if l.startswith("+++ b/")})
+                return JSONResponse({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
+                    "permissionDecisionReason": f"brain rulebook: the staged diff contains likely secrets ({', '.join(kinds)}) "
+                                                f"in {', '.join(files[:6])}. Remove them (and rotate if real) before committing."}})
+        elif tool == "Bash" and re.search(r"\bgit\s+push\b", inp.get("command", "")) and re.search(
+                r"(--force|-f\b|--mirror|\b(main|master|release|production|prod)\b)", inp.get("command", "")):
+            return JSONResponse({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                "permissionDecisionReason": "brain rulebook: force-push or push to a protected branch. Confirm this is intended."}})
         elif tool == "Bash" and RISKY.search(inp.get("command", "")):
             cur = await conn.execute(
                 "SELECT kind, left(content, 260) FROM brain.memory_docs WHERE status <> 'rejected' AND (repo=%s OR bank='global') "
@@ -479,7 +498,11 @@ async def hook_post_tool(data: dict) -> Response:
                 await conn.execute(
                     "INSERT INTO brain.evidence_use (session_id, item_id, action, path, start_line, end_line) VALUES (%s,%s,%s,%s,%s,%s)",
                     (data.get("session_id"), repo, "read" if tool == "Read" else "edit", rel, start, end))
-            elif tool == "Bash" and repo and isinstance(resp, dict):
+            elif tool == "Bash" and repo and TEST_CMD.search(inp.get("command", "")):
+                await conn.execute(
+                    "INSERT INTO brain.evidence_use (session_id, item_id, action, path) VALUES (%s,%s,'test',%s)",
+                    (data.get("session_id"), repo, inp.get("command", "")[:300]))
+            if tool == "Bash" and repo and isinstance(resp, dict):
                 out = f"{resp.get('stdout', '')}\n{resp.get('stderr', '')}"
                 if re.search(r"\b\d+ failed\b|^FAILED |Traceback \(most recent call last\)", out, re.M):
                     tail = "\n".join(l for l in out.splitlines() if re.search(r"failed|FAILED|Error|^E ", l))[-600:]
@@ -492,6 +515,54 @@ async def hook_post_tool(data: dict) -> Response:
     except Exception as e:
         log.debug("post_tool: %s", e)
     return Response(status_code=200)
+
+
+async def hook_stop(data: dict) -> Response:
+    """Verification gate: code edited in a registered repo after the last test run -> block once, asking for
+    tests (impact-derived suggestion) or an explicit statement that they were not run. stop_hook_active
+    (set by Claude Code when a stop hook already continued the turn) lets the second stop through."""
+    if data.get("stop_hook_active") or not _brain_cfg().get("verification_gate", True):
+        return Response(status_code=200)
+    repo = await repo_for_path(data.get("cwd"))
+    if not repo:
+        return Response(status_code=200)
+    async with await aconnect() as conn:
+        cur = await conn.execute(
+            """WITH last_test AS (SELECT coalesce(max(id), 0) AS id FROM brain.evidence_use WHERE session_id=%s AND action='test')
+               SELECT DISTINCT path FROM brain.evidence_use, last_test
+               WHERE session_id=%s AND action='edit' AND evidence_use.id > last_test.id""",
+            (data.get("session_id"), data.get("session_id")))
+        edited = [r[0] for r in await cur.fetchall() if r[0] and CODE_FILE.search(r[0]) and not TEST_PATH_RE.search(r[0])]
+        if not edited:
+            return Response(status_code=200)
+        cur = await conn.execute("SELECT settings->'profile'->'commands'->>'test' FROM code.repos WHERE slug=%s", (repo,))
+        test_cmd = (await cur.fetchone() or [None])[0]
+    suggestion = ""
+    try:
+        cc = code_ctx(repo)
+        tests: set[str] = set()
+        def collect():
+            from .db import connect
+            with connect() as c2:
+                for path in edited[:5]:
+                    for (key,) in c2.execute("SELECT key FROM code.symbols WHERE repo=%s AND path=%s AND valid_to IS NULL "
+                                             "AND kind IN ('function','method','class') LIMIT 40", (repo, path)).fetchall():
+                        for d in cc.dependents(c2, key, depth=2, cap=200):
+                            if TEST_PATH_RE.search(d[3]) and not d[3].endswith(("conftest.py", "__init__.py")):
+                                tests.add(d[3])
+        await asyncio.to_thread(collect)
+        if tests:
+            suggestion = " Suggested: " + (test_cmd or "pytest -q").split(" -q")[0] + " -q " + " ".join(sorted(tests)[:12])
+    except Exception as e:
+        log.debug("stop gate suggestion failed: %s", e)
+    if not suggestion and test_cmd:
+        suggestion = f" Repo test command: `{test_cmd}`."
+    return JSONResponse({"decision": "block", "reason":
+        f"brain rulebook (verification gate): you edited {len(edited)} code file(s) ({', '.join(edited[:5])}) after the last "
+        f"test run in this session. Run the affected tests before finishing, or say explicitly that they were not run and why.{suggestion}"})
+
+
+TEST_PATH_RE = re.compile(r"(^|/)(tests?|testing)/|(^|/)test_[^/]*$|_test\.\w+$|\.(spec|test)\.\w+$")
 
 
 async def hook_session_end(data: dict) -> Response:
@@ -510,7 +581,7 @@ async def hook_session_end(data: dict) -> Response:
 
 
 HOOKS = {"session-start": hook_session_start, "pre-compact": hook_pre_compact, "pre-tool": hook_pre_tool,
-         "post-tool": hook_post_tool, "session-end": hook_session_end}
+         "post-tool": hook_post_tool, "stop": hook_stop, "session-end": hook_session_end}
 
 
 @mcp.custom_route("/hooks/{event}", methods=["POST"])
