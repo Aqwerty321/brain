@@ -38,11 +38,17 @@ def _symbols_for_use(conn, repo: str, path: str, start: int | None, end: int | N
         rows = conn.execute(
             """SELECT key, path, start_line, end_line FROM code.symbols WHERE repo=%s AND valid_to IS NULL AND path=%s
                  AND kind IN ('function','method','class') AND start_line <= %s AND end_line >= %s
-               ORDER BY end_line - start_line LIMIT 6""", (repo, path, end, start)).fetchall()
-        # innermost only: drop a symbol whose span contains another matched symbol (a class around its methods)
-        inner = [r for r in rows if not any(o is not r and r[2] <= o[2] and o[3] <= r[3] and (o[2], o[3]) != (r[2], r[3]) for o in rows)]
-        if inner:
-            return [(r[0], r[1]) for r in inner[:3]]
+               ORDER BY start_line""", (repo, path, end, start)).fetchall()
+        covered = [r for r in rows if start <= r[2] and r[3] <= end]
+        if covered:  # the range spans whole symbols: credit the outermost ones it covers (a class read whole)
+            outer = [r for r in covered if not any(o is not r and o[2] <= r[2] and r[3] <= o[3] for o in covered)]
+            return [(r[0], r[1]) for r in outer[:3]]
+        containing = [r for r in rows if r[2] <= start and end <= r[3]]
+        if containing:  # a narrow range inside a symbol: credit the innermost one
+            r = min(containing, key=lambda r: r[3] - r[2])
+            return [(r[0], r[1])]
+        if rows:
+            return [(r[0], r[1]) for r in rows[:3]]
     return [(f"file:{path}", path)]
 
 
