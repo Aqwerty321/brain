@@ -7,5 +7,6 @@
   "/tmp/*",
   "/private/*"
  ],
- "verification_gate": true
+ "verification_gate": true,
+ "recall_default": "fast"
 }

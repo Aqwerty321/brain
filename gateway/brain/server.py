@@ -87,16 +87,25 @@ def _short(t: str, n: int) -> str:
     return t if len(t) <= n else t[: n - 1] + "…"
 
 
-RECALL_DEPTHS = {"fast": "0.95,6,8", "deep": "0.95,40,50"}
+# Recall depth presets (EVAL.md "Recall quality" / clean latency, stratakinesis, 27 q):
+#   fast      gate 8 x 400 chars   p50 315 ms  p95 326   hit@1 0.70  MRR 0.76
+#   balanced  gate 16 x 300        p50 404     p95 459   hit@1 0.82  MRR 0.85
+#   deep      gate 40 x 300        p50 592     p95 614   hit@1 0.82  MRR 0.87   (gate 50: same quality, 828 ms)
+# The default is the user's call (master prompt §3: no preset meets p50 <= 300 ms with a top-50 rerank):
+# config/brain.json "recall_default". recall(depth=...) overrides it per call.
+RECALL_PRESETS = {"fast": ("0.95,6,8", 400), "balanced": ("0.95,12,16", 300), "deep": ("0.95,24,40", 300)}
 
 
 def recall_cfg(depth: str = "auto") -> dict:
-    """Recall ranking knobs (read per call so evals can sweep them). Defaults = EVAL.md 'recall' decision.
-    depth: auto = the configured default gate (BRAIN_RECALL_GATE); fast / deep = fixed gates (deep reranks
-    ~50 candidates: the master prompt's top-50, for when missing a rule would be costly)."""
-    spec = RECALL_DEPTHS.get(depth) or os.getenv("BRAIN_RECALL_GATE", "0.95,6,8")
-    g = [float(x) for x in spec.split(",")]
-    return {"gate": (g[0], int(g[1]), int(g[2])), "chars": int(os.getenv("BRAIN_RECALL_RERANK_CHARS", "400")),
+    """Recall ranking knobs, read per call. depth: auto (config/brain.json recall_default, else 'fast') or a
+    preset name. For evals, BRAIN_RECALL_GATE / BRAIN_RECALL_RERANK_CHARS override the auto preset."""
+    name = depth if depth in RECALL_PRESETS else _brain_cfg().get("recall_default", "fast")
+    gate_spec, chars = RECALL_PRESETS.get(name, RECALL_PRESETS["fast"])
+    if depth not in RECALL_PRESETS:
+        gate_spec = os.getenv("BRAIN_RECALL_GATE", gate_spec)
+        chars = int(os.getenv("BRAIN_RECALL_RERANK_CHARS", chars))
+    g = [float(x) for x in gate_spec.split(",")]
+    return {"gate": (g[0], int(g[1]), int(g[2])), "chars": int(chars), "preset": name,
             "passage": os.getenv("BRAIN_RECALL_PASSAGE", "1") == "1"}
 
 
@@ -191,13 +200,15 @@ def best_passage(text: str, query: str, chars: int) -> str:
     body = re.sub(r"\n(?!\s*(?:[-*+]|\d+[.)])\s|\s*\n|\s*#|\s*\|)\s*", " ", body)
     sents = [x for x in re.split(r"(?<=[.!?;:])\s+|\n+", body) if x.strip()]
     q = _pterms(query)
-    best, best_score = body[:room], -1
+    best, best_score = body[:room], (-1, -1)
     for i in range(len(sents)):
         win, j = "", i
         while j < len(sents) and len(win) + len(sents[j]) + 1 <= room:
             win, j = (win + " " if win else "") + sents[j], j + 1
         win = win or sents[i][:room]
-        score = len(q & _pterms(win))
+        # most query terms in the window; on a tie, the window that STARTS with the best sentence (the
+        # answer first, so a truncated display still shows it)
+        score = (len(q & _pterms(win)), len(q & _pterms(sents[i])))
         if score > best_score:
             best, best_score = win, score
     return head + "\n" + best
@@ -254,8 +265,8 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
         else:
             line = f"- [{c['layer']}] {c['display']}"
             if c["layer"] == "docs":
-                # show the passage the reranker matched (often the answer), not the section's first lines
-                body = c.get("passage", "").partition("\n")[2] if c.get("passage") else c.get("lead", "")
+                # show the passage that matches the query (often the answer), not the section's first lines
+                body = best_passage(c["text"], query, 300).partition("\n")[2] or c.get("lead", "")
                 if body:
                     line += f" — {_short(body, 260)}"
         if used + len(line) > budget_chars:
@@ -265,7 +276,8 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
     ms = (time.perf_counter() - t0) * 1000
     await log_activation("recall", session_id, repo, query, pool[: len(lines)], ms)
     layers = " ".join(f"{k}={v}" for k, v in layer_counts.items())
-    return (f"recall scope={scope} repo={repo or '-'} ({ms:.0f} ms: arms {arms_ms:.0f}, rerank {rerank_ms:.0f} on {len(pool)}; "
+    return (f"recall scope={scope} repo={repo or '-'} depth={recall_cfg(depth)['preset']} "
+            f"({ms:.0f} ms: arms {arms_ms:.0f}, rerank {rerank_ms:.0f} on {len(pool)}; "
             f"{len(lines)}/{len(cands)} items; layers {layers})\n" + "\n".join(lines))
 
 
@@ -316,11 +328,11 @@ async def recall(query: str, scope: str = "auto", token_budget: int = 1500, repo
     """Retrieve relevant memories (decisions, constraints, preferences, facts), code and docs for a query.
     scope: auto (repo + global when in a repo) | repo | global. repo: the repo slug from the session-start
     brief (defaults to the X-Brain-Repo header). token_budget caps the answer size.
-    depth: auto (default) | fast (rerank ~8 candidates) | deep (rerank ~50, ~0.5 s more): use deep before a
-    risky or wide-reaching change, when missing a rule or decision would be costly."""
+    depth: auto (the configured default) | fast (rerank 8 candidates) | balanced (16) | deep (40, ~0.3 s more
+    than fast): use deep before a risky or wide-reaching change, when missing a rule or decision is costly."""
     repo = repo or header_repo(ctx)
     return await fused_recall(query, scope, repo, max(200, min(token_budget, 6000)),
-                              depth=depth if depth in ("auto", "fast", "deep") else "auto")
+                              depth=depth if depth in RECALL_PRESETS else "auto")
 
 
 @mcp.tool(structured_output=False)

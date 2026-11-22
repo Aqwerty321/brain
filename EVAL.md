@@ -204,3 +204,18 @@ Fusion: memory (Hindsight) ‖ code (lexical + symbol; no inner rerank, no dense
 
 **Gate size:** the latency/quality trade-off, the user's call (master prompt §3). With 3 arms, a gate of 8 lets through only about each arm's top 2. Gate 16 is the step change: hit@1 0.67 → 0.85. Latency for each row: see the clean-latency table below (the sweep above ran while Hindsight consolidated on the same GPU, so its timings are not comparable).
 
+**Clean latency, idle GPU, final memory state** (after consolidation; one discarded warm pass; passage windows start at the best sentence on ties). This is the decision table for `config/brain.json` `"recall_default"`:
+
+| Preset | Gate × chars | p50 ms | p95 ms | hit@1 | hit@3 | hit@5 | MRR |
+|---|---|---|---|---|---|---|---|
+| **fast** (default until the user picks) | 8 × 400 | 323 | 333 | 0.704 | 0.815 | 0.852 | 0.760 |
+| (12 × 300) | 12 × 300 | 342 | 360 | 0.741 | 0.852 | 0.889 | 0.791 |
+| **balanced** | 16 × 300 | 409 | 441 | 0.815 | 0.889 | 0.889 | 0.851 |
+| (24 × 300) | 24 × 300 | 467 | 483 | 0.815 | 0.889 | 0.889 | 0.850 |
+| **deep** | 40 × 300 | 602 | 633 | 0.852 | 0.926 | 0.926 | 0.886 |
+| (≈ "top 50") | 50 × 300 | 828 | 855 | 0.815 | 0.926 | 0.926 | 0.867 |
+
+- **Latency split:** the arms take ~190 ms on stratakinesis (7.4k symbols, 27 docs, 374 facts + observations), and each reranked candidate adds ~13 ms.
+- **The p50 ≤ 300 ms target with a top-50 rerank can't be met on this Mac** (master prompt §3: the user chooses). Even fast misses p50 by ~20 ms on this repo; it measured 240 ms on brain's smaller index.
+- **`recall(depth=…)`** overrides the default per call, e.g. deep before a risky change.
+
