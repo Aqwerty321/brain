@@ -23,14 +23,22 @@ Claude Code ──MCP http://127.0.0.1:7777/mcp──► brain-gateway (8 tools 
 | Reranker | Qwen3-Reranker-0.6B bf16 (converted from the official checkpoint; recipe verified against transformers) | pinned, 1.3 GB |
 | Extraction LLM | Qwen3.5-9B 4-bit, thinking off, schema-enforced JSON (won the bake-off on Hindsight's real retain pipeline; the 14B and Gemma-4-12B don't fit the RAM budget) | on demand, 5 min idle unload, 5.6 GB |
 
-Measured: `code_context` p50 147 ms / p95 535 ms (adaptive rerank), nDCG@10 0.852 on 153 code questions; `recall` p50 240 ms / p95 267 ms. RAM: about 6.9 GB steady with Hindsight down, budget 12 GB steady / 18 GB peak.
+Measured (EVAL.md):
+- **`code_context`:** p50 147 ms / p95 535 ms (adaptive rerank), nDCG@10 0.852 on 153 code questions.
+- **`recall`** on stratakinesis (27 questions), by preset:
+  - fast: p50 323 ms, hit@1 0.70;
+  - balanced: p50 409 ms, hit@1 0.82;
+  - deep: p50 602 ms, hit@1 0.85.
+
+  The default is `recall_default` in `config/brain.json`, and `recall(depth=…)` overrides it per call.
+- **RAM** (physical footprint, GiB): 8.2 steady and 17.1 at peak (sum of lifetime peaks), against budgets of 12 steady and 18 peak.
 
 ## Tools (MCP `brain`)
 
 | Tool | Use |
 |---|---|
 | `code_context(query_or_symbol)` | Exact navigation. Takes a symbol (`Class.method`), "what calls X", "what breaks if I change X" / "tests for X", "outline of <file>", "subclasses of X", a stack trace or `file:line`, or a plain question. Returns verified spans (`ev:` evidence id; `fresh`/`stale`/`moved` checked against disk). |
-| `recall(query, scope, token_budget)` | Memory + code + docs in parallel, RRF-fused, reranked **once** by the cross-encoder. Provisional memories rank slightly lower; repo items slightly higher. |
+| `recall(query, scope, token_budget, depth)` | Memory + code + docs in parallel, RRF-fused, reranked **once** by the cross-encoder on each candidate's best-matching passage. `depth`: fast / balanced / deep (8 / 16 / 40 candidates). Provisional memories rank slightly lower; repo items slightly higher. Docs hits show the matching sentence. |
 | `retain(content, kind, scope)` | Store a fact / decision / preference / observation / constraint. Secrets are redacted or refused; stored as *provisional*. |
 | `reflect(question, scope)` | Synthesised answer over memories (local LLM). |
 | `doc_tree(doc)` / `doc_read('<doc>:<node>')` | Walk a document's section tree, read a section. |

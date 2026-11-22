@@ -131,7 +131,14 @@ Targets (prompt): p50 ≤ 300 ms, p95 ≤ 800 ms → **met by ADAPTIVE** on the 
 | Reranker | **Qwen3-Reranker-0.6B bf16** (own conversion of the official checkpoint), 800 chars, gate ≤ 20, adaptive | Ties zerank-2, within 0.017 of the 4B at 1/7 the latency; recipe verified vs transformers (EVAL checks) |
 | Extraction LLM (LOCKED 2026-11-23) | **Qwen3.5-9B 4bit**, thinking off, schema-enforced JSON, idle-unload 300 s, no TurboQuant KV | Only candidate that fits the RAM budget and completes the real pipeline (bake-off below); faithful facts that keep paths and symbols |
 
-Pinned RAM ≈ 5.4 GB (embedder 4.2 + reranker 1.2); steady stack ≈ 8.7 GB (budget 12). Measured 2026-11-23: stack 13.4 GB with the 9B loaded and idle; oMLX peak 15.0 GB during extraction ⇒ stack peak ≈ 16.4 GB (budget 18).
+Pinned RAM ≈ 5.4 GB (embedder 4.2 + reranker 1.2).
+
+**RAM budget test (2026-11-23)**, physical footprint in exact bytes (GiB):
+- **Steady:** 8.17 GiB with the LLM unloaded (budget 12).
+- **LLM resident:** 13.9 GiB.
+- **Peak:** a sum of lifetime peaks of 17.14 GiB (budget 18), measured across backfill extraction, consolidation and the recall sweeps. oMLX's own high-water mark was 15.48 GiB, bounded by its guard at 95% of the 16 GiB ceiling.
+- macOS memory pressure touched "warn" once, during the peak.
+- Earlier 3 s sampling under-read the peak, because `footprint` rounds ≥ 10 GiB to whole GiB and sampling misses spikes. Doctor now reads bytes and `phys_footprint_peak`.
 
 ## Extraction-LLM bake-off (Hindsight's real retain pipeline, 2026-11-23)
 
