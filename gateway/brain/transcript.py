@@ -12,7 +12,10 @@ from pathlib import Path
 
 MAX_BYTES = 4_000_000
 TEST_FAIL = re.compile(r"\b\d+ failed\b|^FAILED |^E\s{3}", re.M)
-NOT_A_PROMPT = re.compile(r"^(Another Claude session sent a message|\[Image:|<|This session is being continued|\[SYSTEM NOTIFICATION)")
+NOT_A_PROMPT = re.compile(
+    r"^(Another Claude session sent a message|\[Image:|<|This session is being continued|\[SYSTEM NOTIFICATION"
+    r"|Base directory for this skill|\[Request interrupted|Caveat: The messages below|\[Pasted text|The user sent a new message while you were working"
+    r"|# \S+\n\nBase directory|Stop hook feedback|PreToolUse:|PostToolUse:)")
 
 
 def _tail_lines(path: Path) -> list[str]:
