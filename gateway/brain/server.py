@@ -143,14 +143,15 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
     for c, s in zip(pool, scores):
         st = statuses.get(c.get("doc") or "", "approved")
         c["status"] = st
-        c["score"] = s * (0.9 if st == "provisional" else 1.0) * (1.1 if (c.get("bank", "").startswith("repo-") or c["layer"] in ("code", "docs")) else 1.0)
+        c["score"] = s * {"provisional": 0.9, "superseded": 0.4}.get(st, 1.0) * (1.1 if (c.get("bank", "").startswith("repo-") or c["layer"] in ("code", "docs")) else 1.0)
     pool.sort(key=lambda c: -c["score"])
     lines, used = [], 0
     budget_chars = token_budget * 4
     for c in pool:
         if c["layer"] == "memory":
             when = (c.get("when") or "")[:10]
-            line = f"- [mem {c['bank']} {c.get('type') or ''} {when}{' provisional' if c['status'] == 'provisional' else ''} id:{c['id'][:12]}] {_short(c['text'], 400)}"
+            flag = {"provisional": " provisional", "superseded": " SUPERSEDED"}.get(c["status"], "")
+            line = f"- [mem {c['bank']} {c.get('type') or ''} {when}{flag} id:{c['id'][:12]}] {_short(c['text'], 400)}"
         else:
             line = f"- [{c['layer']}] {c['display']}"
         if used + len(line) > budget_chars:
@@ -221,7 +222,14 @@ async def retain(content: str, kind: str = "fact", scope: str = "auto", source: 
     if not res.get("stored"):
         return f"not stored: {res.get('reason')}"
     note = f" (redacted: {', '.join(res['redacted'])})" if res.get("redacted") else ""
-    return f"stored {res['document_id']} in {res['bank']} as {res['status']}{note}"
+    out = f"stored {res['document_id']} in {res['bank']} as {res['status']}{note}"
+    if kind in ("decision", "constraint", "preference"):
+        sims = await STATE["memory"].similar_rules(res["bank"], content, res["document_id"])
+        if sims:
+            out += ("\nSimilar earlier rules. If the new one replaces any, call "
+                    f"review(action='supersede', ids=[...], by='{res['document_id']}'):\n"
+                    + "\n".join(f"  {d} [{k} {str(ts)[:10]}] {_short(c, 200)}" for d, k, ts, c in sims))
+    return out
 
 
 @mcp.tool(structured_output=False)
@@ -275,9 +283,14 @@ async def forget(memory_id: str, reason: str = "", ctx: Context = None) -> str:
 
 
 @mcp.tool(structured_output=False)
-async def review(ctx: Context = None) -> str:
-    """Pending governance items: open proposals (supersession/promotion) and your provisional memories.
-    Approving provisional memories is the user's call (`brain review`); you may forget your own mistakes."""
+async def review(action: str = "list", ids: list[str] | None = None, by: str | None = None, ctx: Context = None) -> str:
+    """Governance. action='list' (default): open proposals + your provisional memories.
+    action='supersede', ids=[old document ids], by=<new document id>: mark older decisions/constraints/preferences
+    as superseded (kept for history, ranked far lower). Approving provisional memories is the user's call (`brain review`)."""
+    if action == "supersede":
+        if not ids or not by:
+            return "review(action='supersede') needs ids=[old ids] and by=<new id>"
+        return await STATE["memory"].supersede(ids, by)
     pend = await STATE["memory"].pending(20)
     async with await aconnect() as conn:
         cur = await conn.execute("SELECT id, kind, priority, summary FROM brain.proposals WHERE status='open' ORDER BY priority DESC, ts DESC LIMIT 20")

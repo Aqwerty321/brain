@@ -77,3 +77,21 @@ def test_refuses_mostly_secret_and_user_source_is_approved(mem):
                             scope="global", repo=None, source="user", session_id="pytest-gov")
         assert r2["stored"] and r2["status"] == "approved" and r2["bank"] == "global"
     asyncio.run(go())
+
+
+def test_supersede_marks_and_keeps(mem):
+    m, fake = mem
+
+    async def go():
+        old = await m.retain("Decision: deploy with docker compose on the VPS.", kind="decision", scope="global", repo=None,
+                             source="claude-code", session_id="pytest-gov")
+        new = await m.retain("Decision: deploy with kamal instead of docker compose.", kind="decision", scope="global", repo=None,
+                             source="claude-code", session_id="pytest-gov")
+        msg = await m.supersede([old["document_id"]], new["document_id"])
+        assert old["document_id"] in msg
+        st = await m.statuses([old["document_id"], new["document_id"]])
+        assert st[old["document_id"]] == "superseded" and st[new["document_id"]] == "provisional"
+        assert old["document_id"] in fake.docs  # kept, not deleted
+        again = await m.supersede([old["document_id"]], new["document_id"])
+        assert "nothing" in again
+    asyncio.run(go())

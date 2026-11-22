@@ -120,6 +120,38 @@ class Memory:
                 return f"invalidated memory {memory_id} in {bank}"
         return f"no memory {memory_id} found"
 
+    async def similar_rules(self, bank: str, content: str, exclude_doc: str, k: int = 3) -> list[tuple]:
+        """Older decisions/constraints/preferences in the same bank that look like what `content` may replace."""
+        try:
+            res = await self.recall(bank, content, max_tokens=1200, budget="low")
+        except Exception:
+            return []
+        docs = [r.get("document_id") for r in res if r.get("document_id") and r.get("document_id") != exclude_doc]
+        if not docs:
+            return []
+        async with await aconnect() as conn:
+            cur = await conn.execute(
+                """SELECT document_id, kind, created_at, left(content, 220) FROM brain.memory_docs
+                   WHERE document_id = ANY(%s) AND kind IN ('decision','constraint','preference')
+                     AND status IN ('provisional','approved')""", (docs,))
+            rows = {r[0]: r for r in await cur.fetchall()}
+        out = []
+        for d in dict.fromkeys(docs):
+            if d in rows:
+                out.append(rows[d])
+            if len(out) >= k:
+                break
+        return out
+
+    async def supersede(self, old_ids: list[str], new_id: str, by: str = "claude-code") -> str:
+        async with await aconnect() as conn:
+            cur = await conn.execute(
+                "UPDATE brain.memory_docs SET status='superseded', superseded_by=%s, decided_at=now(), decided_by=%s "
+                "WHERE document_id = ANY(%s) AND status IN ('provisional','approved') RETURNING document_id",
+                (new_id, by, old_ids))
+            done = [r[0] for r in await cur.fetchall()]
+        return f"marked superseded by {new_id}: {', '.join(done) or 'nothing (unknown ids or already superseded/rejected)'}"
+
     async def pending(self, limit: int = 30) -> list[tuple]:
         async with await aconnect() as conn:
             cur = await conn.execute(
