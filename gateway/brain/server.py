@@ -161,11 +161,16 @@ async def log_activation(tool: str, session_id: str | None, repo: str | None, qu
 # ---------------------------------------------------------------------------- MCP server
 @asynccontextmanager
 async def lifespan(_server):
+    from .worker import run_forever
     STATE["models"] = Models()
     STATE["memory"] = Memory()
+    stop = asyncio.Event()
+    task = asyncio.create_task(run_forever(stop))
     try:
         yield {}
     finally:
+        stop.set()
+        await task
         await STATE["models"].close()
         await STATE["memory"].close()
 

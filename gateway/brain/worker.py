@@ -1,0 +1,149 @@
+"""Background worker inside the gateway: turns events into derived state. Deterministic, no LLM.
+
+  evidence.use  -> Hebbian co-activation between symbols Claude actually read/edited together in a
+                   session window (brain.learning.reinforce); watermark in brain.kv.
+  memory.retained -> applies_to edges from the memory to code it mentions (paths, symbol names).
+Runs every POLL seconds and on NOTIFY brain_events; every handler is isolated and fail-soft."""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from collections import defaultdict
+from pathlib import Path
+
+from .db import connect
+from .learning import reinforce
+
+log = logging.getLogger("brain.worker")
+POLL = 30.0
+EDIT_W, READ_W = 1.0, 0.7
+WINDOW = 40  # last N uses per session form one co-activation window
+
+
+def _kv_get(conn, k: str, default):
+    row = conn.execute("SELECT v FROM brain.kv WHERE k=%s", (k,)).fetchone()
+    return row[0] if row else default
+
+
+def _kv_set(conn, k: str, v) -> None:
+    conn.execute("INSERT INTO brain.kv (k, v) VALUES (%s, %s::jsonb) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, updated_at=now()",
+                 (k, json.dumps(v)))
+
+
+def _symbols_for_use(conn, repo: str, path: str, start: int | None, end: int | None) -> list[tuple[str, str]]:
+    """Symbols a read/edit touched: overlapping functions/methods/classes, else the module chunk key."""
+    if start and end:
+        rows = conn.execute(
+            """SELECT key, path, start_line, end_line FROM code.symbols WHERE repo=%s AND valid_to IS NULL AND path=%s
+                 AND kind IN ('function','method','class') AND start_line <= %s AND end_line >= %s
+               ORDER BY end_line - start_line LIMIT 6""", (repo, path, end, start)).fetchall()
+        # innermost only: drop a symbol whose span contains another matched symbol (a class around its methods)
+        inner = [r for r in rows if not any(o is not r and r[2] <= o[2] and o[3] <= r[3] and (o[2], o[3]) != (r[2], r[3]) for o in rows)]
+        if inner:
+            return [(r[0], r[1]) for r in inner[:3]]
+    return [(f"file:{path}", path)]
+
+
+def process_evidence(conn) -> int:
+    last = _kv_get(conn, "worker.evidence_use.last_id", 0)
+    rows = conn.execute(
+        "SELECT id, session_id, item_id, action, path, start_line, end_line FROM brain.evidence_use WHERE id > %s ORDER BY id LIMIT 2000",
+        (last,)).fetchall()
+    if not rows:
+        return 0
+    by_session: dict[tuple[str, str], list] = defaultdict(list)
+    for r in rows:
+        if r[2]:  # item_id holds the repo slug for hook-recorded uses
+            by_session[(r[1] or "", r[2])].append(r)
+    pairs = 0
+    for (session, repo), uses in by_session.items():
+        # include recent prior uses in the same session so windows span worker batches
+        prior = conn.execute(
+            "SELECT id, session_id, item_id, action, path, start_line, end_line FROM brain.evidence_use "
+            "WHERE session_id=%s AND item_id=%s AND id <= %s ORDER BY id DESC LIMIT %s", (session, repo, last, WINDOW)).fetchall()
+        window = list(reversed(prior)) + uses
+        for i in range(0, len(window), WINDOW):
+            acts: dict[str, tuple[float, str]] = {}
+            for _id, _s, _r, action, path, start, end in window[max(0, i - WINDOW // 2): i + WINDOW]:
+                w = EDIT_W if action == "edit" else READ_W
+                for key, p in _symbols_for_use(conn, repo, path, start, end):
+                    if acts.get(key, (0.0, ""))[0] < w:
+                        acts[key] = (w, p)
+            if len(acts) >= 2:
+                pairs += reinforce(conn, repo, acts)
+    _kv_set(conn, "worker.evidence_use.last_id", rows[-1][0])
+    conn.commit()
+    return pairs
+
+
+PATHISH = re.compile(r"[\w./-]+\.(py|ts|tsx|js|go|rs|c|h|cpp|java|rb|toml|yaml|yml|json|md)\b")
+IDENTISH = re.compile(r"`([A-Za-z_][\w.]*)`|\b([A-Z][a-z0-9]+[A-Z]\w*|[a-z]+_[a-z0-9_]+)\b")
+
+
+def link_memory_to_code(conn, document_id: str) -> int:
+    row = conn.execute("SELECT repo, content FROM brain.memory_docs WHERE document_id=%s", (document_id,)).fetchone()
+    if not row or not row[0]:
+        return 0
+    repo, content = row
+    targets: set[str] = set()
+    for m in PATHISH.finditer(content):
+        p = m.group(0).lstrip("./")
+        if conn.execute("SELECT 1 FROM code.files WHERE repo=%s AND valid_to IS NULL AND (path=%s OR path LIKE %s)",
+                        (repo, p, f"%/{p}")).fetchone():
+            targets.add(f"file:{p}")
+    for m in IDENTISH.finditer(content):
+        ident = next(g for g in m.groups() if g)
+        for (key,) in conn.execute(
+                "SELECT key FROM code.symbols WHERE repo=%s AND valid_to IS NULL AND (qualname=%s OR name=%s) AND kind <> 'variable' LIMIT 3",
+                (repo, ident, ident.split(".")[-1])).fetchall():
+            targets.add(key)
+    with conn.cursor() as cur:
+        cur.executemany("INSERT INTO code.edges (repo, src, dst, kind, weight) VALUES (%s,%s,%s,'applies_to',1.0) ON CONFLICT DO NOTHING",
+                        [(repo, f"mem:{document_id}", t) for t in targets])
+    return len(targets)
+
+
+def process_events(conn) -> int:
+    rows = conn.execute(
+        "SELECT id, kind, payload FROM brain.events WHERE status='pending' ORDER BY id LIMIT 200 FOR UPDATE SKIP LOCKED").fetchall()
+    done = 0
+    for eid, kind, payload in rows:
+        try:
+            if kind == "memory.retained":
+                link_memory_to_code(conn, payload.get("document_id"))
+            conn.execute("UPDATE brain.events SET status='done', attempts=attempts+1 WHERE id=%s", (eid,))
+            done += 1
+        except Exception as e:
+            conn.rollback()
+            conn.execute("UPDATE brain.events SET attempts=attempts+1, error=%s, status=CASE WHEN attempts >= 4 THEN 'failed' ELSE 'pending' END WHERE id=%s",
+                         (str(e)[:500], eid))
+    conn.commit()
+    return done
+
+
+def tick() -> dict:
+    out = {}
+    with connect() as conn:
+        for name, fn in (("evidence_pairs", process_evidence), ("events", process_events)):
+            try:
+                out[name] = fn(conn)
+            except Exception as e:
+                conn.rollback()
+                log.warning("worker %s failed: %s", name, e)
+    return out
+
+
+async def run_forever(stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        try:
+            res = await asyncio.to_thread(tick)
+            if any(res.values()):
+                log.info("worker: %s", res)
+        except Exception as e:
+            log.warning("worker tick failed: %s", e)
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=POLL)
+        except asyncio.TimeoutError:
+            pass
