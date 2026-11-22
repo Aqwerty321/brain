@@ -26,6 +26,7 @@ class Memory:
     def __init__(self, timeout: float = 30.0):
         self.http = httpx.AsyncClient(base_url=HINDSIGHT, timeout=timeout)
         self._banks: set[str] = set()
+        self._banks_listed = False
 
     async def close(self) -> None:
         await self.http.aclose()
@@ -37,12 +38,22 @@ class Memory:
             return False
 
     async def ensure_bank(self, bank: str) -> None:
+        """Create the bank if Hindsight doesn't have it. (Hindsight has no GET for a single bank: it answers
+        405, which the old probe mistook for "exists", so `global` was never created and every recall's
+        global arm 404'd. List once, then PUT only what is missing.)"""
         if bank in self._banks:
             return
-        r = await self.http.get(f"/v1/default/banks/{bank}")
-        if r.status_code == 404:
-            r = await self.http.put(f"/v1/default/banks/{bank}", json={"name": bank})
-            r.raise_for_status()
+        if not self._banks_listed:
+            r = await self.http.get("/v1/default/banks")
+            if r.status_code == 200:
+                data = r.json()
+                items = data.get("banks") if isinstance(data, dict) else data
+                self._banks.update(b.get("bank_id") or b.get("id") or b.get("name") for b in items or [] if isinstance(b, dict))
+                self._banks_listed = True
+            if bank in self._banks:
+                return
+        r = await self.http.put(f"/v1/default/banks/{bank}", json={"name": bank})
+        r.raise_for_status()
         self._banks.add(bank)
 
     # ------------------------------------------------------------------ write path

@@ -87,10 +87,16 @@ def _short(t: str, n: int) -> str:
     return t if len(t) <= n else t[: n - 1] + "…"
 
 
-async def fused_recall(query: str, scope: str, repo: str | None, token_budget: int, session_id: str | None = None) -> str:
-    t0 = time.perf_counter()
+def recall_cfg() -> dict:
+    """Recall ranking knobs (read per call so evals can sweep them). Defaults = EVAL.md 'recall' decision."""
+    g = [float(x) for x in os.getenv("BRAIN_RECALL_GATE", "0.95,6,8").split(",")]
+    return {"gate": (g[0], int(g[1]), int(g[2])), "chars": int(os.getenv("BRAIN_RECALL_RERANK_CHARS", "400")),
+            "passage": os.getenv("BRAIN_RECALL_PASSAGE", "1") == "1"}
+
+
+async def recall_candidates(query: str, scope: str, repo: str | None) -> list[dict]:
+    """Run the memory / code / docs arms in parallel; candidates carry their per-arm rank."""
     mem: Memory = STATE["memory"]
-    models: Models = STATE["models"]
     cands: list[dict] = []
 
     async def mem_arm(bank: str):
@@ -143,35 +149,91 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
                  "rank": i} for i, r in enumerate(rows)]
 
     arms = [mem_arm(b) for b in banks(scope, repo)] + [code_arm(), docs_arm()]
-    t_arms = time.perf_counter()
     for res in await asyncio.gather(*arms):
         cands.extend(res)
-    arms_ms = (time.perf_counter() - t_arms) * 1000
-    layer_counts = {L: sum(1 for c in cands if c["layer"] == L) for L in ("memory", "code", "docs")}
-    if not cands:
-        return f"recall: nothing found for {query!r} (scope={scope}, repo={repo or '-'})"
-    # RRF across arms (k=60), MDEMG sparse gate (<= 20), then ONE cross-encoder rerank on short texts
+    return cands
+
+
+_PSTOP = frozenset("the and for are was were with that this from what which when where how does should can could "
+                   "would into onto about there their them they you your our its has have had not but all any".split())
+
+
+def _pterms(text: str) -> set[str]:
+    """Crude stems of content words (for passage selection only)."""
+    out = set()
+    for t in re.findall(r"[a-z0-9_]{3,}", text.lower()):
+        if t in _PSTOP:
+            continue
+        for suf in ("ing", "ed", "es", "s"):
+            if t.endswith(suf) and len(t) - len(suf) >= 4:
+                t = t[: -len(suf)]
+                break
+        out.add(t)
+    return out
+
+
+def best_passage(text: str, query: str, chars: int) -> str:
+    """The `chars`-long window of consecutive sentences sharing the most query terms (the first line, a
+    'Doc › Section' title for docs, is always kept). A section's answer is often past its first 400 chars."""
+    if len(text) <= chars:
+        return text
+    head, _, body = text.partition("\n")
+    head = head[:120]
+    room = max(80, chars - len(head) - 1)
+    # a markdown line wrap is not a boundary: re-join wrapped lines, keep bullets/blank lines/headings apart
+    body = re.sub(r"\n(?!\s*(?:[-*+]|\d+[.)])\s|\s*\n|\s*#|\s*\|)\s*", " ", body)
+    sents = [x for x in re.split(r"(?<=[.!?;:])\s+|\n+", body) if x.strip()]
+    q = _pterms(query)
+    best, best_score = body[:room], -1
+    for i in range(len(sents)):
+        win, j = "", i
+        while j < len(sents) and len(win) + len(sents[j]) + 1 <= room:
+            win, j = (win + " " if win else "") + sents[j], j + 1
+        win = win or sents[i][:room]
+        score = len(q & _pterms(win))
+        if score > best_score:
+            best, best_score = win, score
+    return head + "\n" + best
+
+
+async def rank_candidates(query: str, cands: list[dict]) -> tuple[list[dict], float]:
+    """Status prefilter -> RRF across arms (k=60) -> MDEMG sparse gate -> ONE cross-encoder rerank -> score.
+    Quarantined/rejected memories are dropped BEFORE the gate so they never take a rerank slot."""
+    mem: Memory = STATE["memory"]
+    models: Models = STATE["models"]
+    cfg = recall_cfg()
     from .code.gate import sparse_gate
+    statuses = await mem.statuses([c["doc"] for c in cands if c.get("doc")])
+    cands = [c for c in cands if statuses.get(c.get("doc") or "", "approved") not in ("quarantined", "rejected")]
     for c in cands:
         c["rrf"] = 1.0 / (60 + c["rank"] + 1)
+        c["status"] = statuses.get(c.get("doc") or "", "approved")
     ordered = sorted(cands, key=lambda c: -c["rrf"])
-    active, _dropped = sparse_gate([(str(i), c["rrf"]) for i, c in enumerate(ordered[:40])], 0.95, 6, 8)
+    active, _dropped = sparse_gate([(str(i), c["rrf"]) for i, c in enumerate(ordered[:40])], *cfg["gate"])
     pool = [ordered[int(i)] for i, _ in active]
+    texts = [best_passage(c["text"], query, cfg["chars"]) if cfg["passage"] else c["text"][: cfg["chars"]] for c in pool]
     t_rr = time.perf_counter()
     try:
-        scores = await models.rerank(query, [c["text"][:400] for c in pool])
+        scores = await models.rerank(query, texts)
     except Exception as e:
         log.warning("rerank failed (%s); using RRF order", e)
         scores = [c["rrf"] for c in pool]
     rerank_ms = (time.perf_counter() - t_rr) * 1000
-    statuses = await mem.statuses([c["doc"] for c in pool if c.get("doc")])
-    keep = [(c, sc) for c, sc in zip(pool, scores) if statuses.get(c.get("doc") or "", "approved") not in ("quarantined", "rejected")]
-    pool, scores = [c for c, _ in keep], [sc for _, sc in keep]
-    for c, s in zip(pool, scores):
-        st = statuses.get(c.get("doc") or "", "approved")
-        c["status"] = st
-        c["score"] = s * {"provisional": 0.9, "superseded": 0.4}.get(st, 1.0) * (1.1 if (c.get("bank", "").startswith("repo-") or c["layer"] in ("code", "docs")) else 1.0)
+    for c, sc in zip(pool, scores):
+        c["score"] = sc * {"provisional": 0.9, "superseded": 0.4}.get(c["status"], 1.0) * (
+            1.1 if (c.get("bank", "").startswith("repo-") or c["layer"] in ("code", "docs")) else 1.0)
     pool.sort(key=lambda c: -c["score"])
+    return pool, rerank_ms
+
+
+async def fused_recall(query: str, scope: str, repo: str | None, token_budget: int, session_id: str | None = None) -> str:
+    t0 = time.perf_counter()
+    cands = await recall_candidates(query, scope, repo)
+    arms_ms = (time.perf_counter() - t0) * 1000
+    layer_counts = {L: sum(1 for c in cands if c["layer"] == L) for L in ("memory", "code", "docs")}
+    if not cands:
+        return f"recall: nothing found for {query!r} (scope={scope}, repo={repo or '-'})"
+    pool, rerank_ms = await rank_candidates(query, cands)
     lines, used = [], 0
     budget_chars = token_budget * 4
     for c in pool:

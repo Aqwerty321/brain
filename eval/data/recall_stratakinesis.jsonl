@@ -1,0 +1,27 @@
+{"query": "what must I do when a change alters simulation output", "expect": ["determinism goldens", "determinism golden"]}
+{"query": "which branch do I merge feature work into", "expect": ["mdemg-dev01"]}
+{"query": "can I edit the vendored box2d library directly", "expect": ["vendor_box2d.sh", "commit in the fork"]}
+{"query": "how do I mark a test for a known defect", "expect": ["xfail(strict=true", "xfail"]}
+{"query": "which warnings are treated as errors in the test suite", "expect": ["resourcewarning"]}
+{"query": "can the simulation use wall-clock time or unseeded randomness", "expect": ["wall-clock", "unseeded"]}
+{"query": "how is a body's mass computed", "expect": ["density × area", "density x area", "mass = density", "density times area"]}
+{"query": "where are OpenGL calls allowed", "expect": ["no gl outside", "strata/render/gpu.py"]}
+{"query": "should I keep a deprecated alias when I rename an API", "expect": ["no nostalgia", "no compatibility wrappers", "deprecation shims"]}
+{"query": "what commit message format does the project use", "expect": ["conventional commits"]}
+{"query": "what checks must pass before committing", "expect": ["lint-imports", "ruff format --check"]}
+{"query": "how should a shader compute a hash", "expect": ["shaders.hash"]}
+{"query": "which pytest markers exist", "expect": ["strict markers", "slow, render, golden, perf"]}
+{"query": "how is a rig placed, turned and mirrored", "expect": ["its own frame", "placement(x, y, angle, facing)"]}
+{"query": "is a game written as Python code or stored as data", "expect": ["graph document"]}
+{"query": "which Python version does strata target", "expect": ["3.14"]}
+{"query": "how do the render tests avoid using the GPU", "expect": ["llvmpipe", "libgl_always_software", "strata_test_gl"]}
+{"query": "where are architectural decisions recorded", "expect": ["docs/adr/nnnn-title.md", "as adrs", "docs/adr/"]}
+{"query": "should objects that move off screen be removed", "expect": ["out of view", "off-screen"]}
+{"query": "can systems or components hold lambdas or closures", "expect": ["must pickle", "no lambdas"]}
+{"query": "in what timestep does physics advance", "expect": ["fixed_dt"]}
+{"query": "how are lighting and shadows computed", "expect": ["jump flood", "distance field"]}
+{"query": "can visual effects like particles and trails affect the simulation", "expect": ["drawing never steers", "render-side random generator", "never acts on"]}
+{"query": "are positions in pixels or world units", "expect": ["world units"]}
+{"query": "which physics engine does strata use and is it forked", "expect": ["box2d v3", "strata-avbd"]}
+{"query": "how does the renderer avoid rebuilding geometry every frame", "expect": ["kept on the gpu", "laid out once"]}
+{"query": "how does restoring a snapshot work", "expect": ["canonical rebuild", "restore equals continue"]}
