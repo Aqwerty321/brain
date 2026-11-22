@@ -109,3 +109,37 @@ def render_state(state: dict, header: str) -> str:
     if state.get("last_assistant"):
         out.append("Last assistant message (tail): " + state["last_assistant"][-600:].replace("\n", " "))
     return "\n".join(out)
+
+
+def condense(transcript_path: str, max_chars: int = 7000) -> str:
+    """Conversation-only condensate of a session for provisional decision extraction: the user's
+    requests and the assistant's prose (no tool calls/results, no system/agent notifications).
+    Newest material is kept when over budget. Callers must redact before storing."""
+    p = Path(transcript_path)
+    if not p.exists():
+        return ""
+    turns: list[str] = []
+    for line in _tail_lines(p):
+        try:
+            e = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        m = e.get("message") or {}
+        c = m.get("content")
+        if e.get("type") == "user":
+            texts = [c] if isinstance(c, str) else [b.get("text", "") for b in c or [] if isinstance(b, dict) and b.get("type") == "text"]
+            for t in texts:
+                t = (t or "").strip()
+                if t and not NOT_A_PROMPT.match(t):
+                    turns.append(f"USER: {t[:1500]}")
+        elif e.get("type") == "assistant" and isinstance(c, list):
+            for b in c:
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
+                    turns.append(f"ASSISTANT: {b['text'].strip()[:2000]}")
+    out, size = [], 0
+    for t in reversed(turns):
+        if size + len(t) > max_chars:
+            break
+        out.append(t)
+        size += len(t) + 1
+    return "\n".join(reversed(out))
