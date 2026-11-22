@@ -19,11 +19,13 @@ from .metrics import percentile
 
 def main() -> None:
     model_dir = Path(sys.argv[1])
+    top = int(sys.argv[2]) if len(sys.argv) > 2 else 20  # production gates to <= 20 before reranking
     true_id = json.loads((model_dir / "1_LogitScore/config.json").read_text())["true_token_id"]
     model, tok = load(str(model_dir))
     data = json.loads((RESULTS / "rerank_pools.json").read_text())
     ranked, lat = [], []
     for row, pool in zip(data["rows"], data["pools"]):
+        pool = pool[:top]
         t = time.perf_counter()
         scores = []
         for d in pool:
@@ -34,7 +36,7 @@ def main() -> None:
         order = sorted(range(len(pool)), key=lambda j: -scores[j])
         ranked.append([pool[j]["key"] for j in order])
     m = score_rows(data["rows"], ranked)
-    print(json.dumps({"name": f"rerank-direct:{model_dir.name}", "metrics": m,
+    print(json.dumps({"name": f"rerank-direct:{model_dir.name}@top{top}", "metrics": m,
                       "latency_ms_p50": round(percentile(lat, 50)), "latency_ms_p95": round(percentile(lat, 95)),
                       "note": "unbatched direct MLX loop; latency not comparable to oMLX"}, indent=1))
 
