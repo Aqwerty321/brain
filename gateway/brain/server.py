@@ -209,7 +209,7 @@ async def rank_candidates(query: str, cands: list[dict]) -> tuple[list[dict], fl
         c["rrf"] = 1.0 / (60 + c["rank"] + 1)
         c["status"] = statuses.get(c.get("doc") or "", "approved")
     ordered = sorted(cands, key=lambda c: -c["rrf"])
-    active, _dropped = sparse_gate([(str(i), c["rrf"]) for i, c in enumerate(ordered[:40])], *cfg["gate"])
+    active, _dropped = sparse_gate([(str(i), c["rrf"]) for i, c in enumerate(ordered[: max(40, cfg["gate"][2])])], *cfg["gate"])
     pool = [ordered[int(i)] for i, _ in active]
     texts = [best_passage(c["text"], query, cfg["chars"]) if cfg["passage"] else c["text"][: cfg["chars"]] for c in pool]
     t_rr = time.perf_counter()

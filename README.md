@@ -15,13 +15,13 @@ Claude Code ──MCP http://127.0.0.1:7777/mcp──► brain-gateway (8 tools 
                                     mirror/ (git, Markdown) + backups/ (pg_dump ×14) = source of truth
 ```
 
-## Models (locked 2026-11-22; see EVAL.md)
+## Models (locked 2026-11-22/23; see EVAL.md)
 
 | Role | Model | Resident |
 |---|---|---|
 | Embedder | Qwen3-Embedding-4B 8-bit, Matryoshka 1024 dims (code chunks, memories, queries) | pinned, 4.2 GB |
 | Reranker | Qwen3-Reranker-0.6B bf16 (converted from the official checkpoint; recipe verified against transformers) | pinned, 1.3 GB |
-| Extraction LLM | bake-off on Hindsight's real retain pipeline in progress (Qwen3.5-9B / Gemma-4-12B / Qwen3-14B) | on demand, 5 min idle unload |
+| Extraction LLM | Qwen3.5-9B 4-bit, thinking off, schema-enforced JSON (won the bake-off on Hindsight's real retain pipeline; the 14B and Gemma-4-12B don't fit the RAM budget) | on demand, 5 min idle unload, 5.6 GB |
 
 Measured: `code_context` p50 147 ms / p95 535 ms (adaptive rerank), nDCG@10 0.852 on 153 code questions; `recall` p50 240 ms / p95 267 ms. RAM: about 6.9 GB steady with Hindsight down, budget 12 GB steady / 18 GB peak.
 
@@ -42,10 +42,11 @@ Scope: inside a repo registered with `brain add-repo`, a local-scope MCP entry s
 
 | Hook | What it does |
 |---|---|
-| SessionStart | Injects the last working-state snapshot for this repo (after compaction/resume: the exact snapshot), the index status, standing decisions/constraints, and open proposals. |
+| SessionStart | Unknown git repo: bootstraps it in the background (index, docs, profile, backfills). Known repo: injects the last working-state snapshot (after compaction/resume: the exact one), index status + repo commands, and an index of the repo's rules (lead of each) and ADR decisions. |
 | PreCompact | Saves a deterministic working-state snapshot from the transcript (requests, plan + statuses, files edited/read, failing commands). Returns compaction instructions that preserve them. |
-| PreToolUse | **Edits:** warns with recorded constraints/decisions that mention the file. **Bash:** destructive or outward-facing commands (force-push, publish, deploy, migrations, `rm -rf`, …) get deploy-safety context, runbook memories and recent failures. Warn-only. |
-| PostToolUse | Records which spans were read/edited (feeds Hebbian learning) and failing test runs (failure memory). |
+| PreToolUse | **Edits:** warns with recorded constraints/decisions that mention the file. **Bash:** destructive or outward-facing commands (force-push, publish, deploy, migrations, `rm -rf`, …) get deploy-safety context, runbook memories and recent failures; `git commit` with secrets in the staged diff is denied; pushes to protected branches ask. **retain:** binds the content hash to the session (taint). |
+| PostToolUse | Records which spans were read/edited (feeds Hebbian learning), test runs, failing test runs (failure memory), and untrusted reads (web, external MCP, remote fetches; the browser pane only off-loopback), which quarantine that session's retains. |
+| Stop | Verification gate: code edited in a registered repo after the last test run blocks the stop once, asking for the affected tests or an explicit "not run". |
 | SessionEnd | Snapshot plus a queued, redacted conversation condensate, retained as a provisional observation (decisions get extracted by Hindsight). |
 
 ## Operate
@@ -55,10 +56,15 @@ brain doctor          services, 127.0.0.1-only binds, physical-footprint RAM vs 
 brain status          + repos, vectors, memory governance counts
 brain add-repo PATH   index code (SCIP) + docs (+ vectors once models are locked), create the bank, register MCP (local scope)
 brain reindex SLUG    incremental (unchanged files untouched; history kept via valid_to)
-brain review          list provisional memories; --approve ID… / --reject ID… (reject = delete)
+brain bootstrap [PATH] index + profile + backfill a repo (ADR decisions, rule sections, past sessions); --dry-run
+brain review          list provisional/quarantined memories; --approve ID… / --reject ID… (reject = delete);
+                      --retaint re-checks quarantined session memories after a taint-rule fix
 brain eval            code eval on the real pipeline (EVAL.md has the history)
 brain backup          Markdown mirror commit + pg_dump (14 dailies)
 brain nightly         reindex, prune decayed Hebbian links, auto-promote provisional > 7 days, mirror, backup (LaunchAgent 03:30)
+brain lock-models     write the model choice to models.json + hindsight.env + oMLX settings; restarts oMLX and Hindsight
+scripts/offline-proof.sh   with Wi-Fi OFF: restart everything offline, exercise every layer, fail on any non-loopback socket
+scripts/reboot-check.sh    after a reboot: every service came back by itself, doctor, live recall
 ```
 
 Services are LaunchAgents (`launchd/*.plist`, installed by `scripts/install-launchd.sh`). Logs go to `~/Library/Logs/brain/`. Postgres runs via `brew services` (postgresql@18).
