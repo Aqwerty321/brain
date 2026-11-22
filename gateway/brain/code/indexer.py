@@ -55,6 +55,11 @@ class IndexReport:
 
 
 def _git(root: Path, *args: str) -> str:
+    """git output for `root` only if root is its own repo toplevel (a plain directory nested inside some
+    other repo, like an eval snapshot under ~/brain, must not pick up the outer repo's history)."""
+    top = subprocess.run(["git", "-C", str(root), "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
+    if not top or Path(top).resolve() != root.resolve():
+        return ""
     return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False).stdout
 
 
@@ -63,7 +68,7 @@ def repo_slug(root: Path) -> str:
 
 
 def discover_files(root: Path, exclude: list[str]) -> list[str]:
-    if (root / ".git").exists():
+    if _git(root, "rev-parse", "--is-inside-work-tree").strip() == "true":
         tracked = _git(root, "ls-files", "-z").split("\0")
         untracked = _git(root, "ls-files", "-z", "--others", "--exclude-standard").split("\0")
         candidates = {*tracked, *untracked} - {""}

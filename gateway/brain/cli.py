@@ -1,19 +1,220 @@
-"""brain CLI. Subcommands are added phase by phase."""
+"""brain CLI.
+
+  brain doctor | status
+  brain add-repo <path> [--slug S] [--no-mcp]     index code (+ vectors if models locked), create the
+                                                  repo memory bank, register a LOCAL-scope MCP entry
+  brain remove-repo <slug>                         unregister + mark repo rows invalid (no data deleted)
+  brain reindex <slug>                             incremental reindex (+ vectors)
+  brain review [--approve ID ...] [--reject ID ...] [--approve-all-older-than DAYS]
+  brain mcp-install                                user-scope `brain` MCP entry (global bank)
+  brain hooks-install [--dry-run]                  merge brain hooks into ~/.claude/settings.json (backup first)
+  brain eval | backup | rebuild | index-doc        (see README; added as phases land)
+"""
 from __future__ import annotations
-import argparse, sys
+
+import argparse
+import asyncio
+import datetime as dt
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+GATEWAY_URL = "http://127.0.0.1:7777/mcp"
+HOOK_URL = "http://127.0.0.1:7777/hooks"
+CLAUDE_SETTINGS = Path.home() / ".claude/settings.json"
+
+
+def _claude(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(["claude", *args], cwd=cwd, capture_output=True, text=True, timeout=60)
+
+
+def _models_locked() -> bool:
+    from .models import cfg
+    return bool(cfg().get("locked"))
+
+
+def cmd_add_repo(a) -> int:
+    from .code.indexer import index_repo, repo_slug
+    root = Path(a.path).expanduser().resolve()
+    if not root.is_dir():
+        print(f"not a directory: {root}", file=sys.stderr)
+        return 2
+    slug = a.slug or repo_slug(root)
+    print(f"indexing {root} as {slug} …")
+    index_repo(root, slug=slug)
+    if _models_locked():
+        from .code.embed import embed_repo
+        embed_repo(slug)
+    else:
+        print("models not locked yet: skipping vectors (code_context runs lexical + graph + symbol)")
+    try:
+        from .memory import Memory
+        async def mk():
+            m = Memory()
+            try:
+                await m.ensure_bank(f"repo-{slug}")
+            finally:
+                await m.close()
+        asyncio.run(mk())
+        print(f"memory bank repo-{slug} ready")
+    except Exception as e:
+        print(f"memory bank not created (Hindsight down?): {e}")
+    if not a.no_mcp:
+        _claude("mcp", "remove", "-s", "local", "brain", cwd=root)
+        r = _claude("mcp", "add", "-s", "local", "-t", "http", "brain", GATEWAY_URL, "-H", f"X-Brain-Repo: {slug}", cwd=root)
+        print(("registered local-scope MCP 'brain' for " + str(root)) if r.returncode == 0 else f"mcp add failed: {r.stderr.strip()}")
+    return 0
+
+
+def cmd_remove_repo(a) -> int:
+    from .db import connect
+    with connect() as conn:
+        row = conn.execute("SELECT root FROM code.repos WHERE slug=%s", (a.slug,)).fetchone()
+        if not row:
+            print(f"unknown repo {a.slug}")
+            return 2
+        conn.execute("UPDATE code.files SET valid_to=now() WHERE repo=%s AND valid_to IS NULL", (a.slug,))
+        conn.execute("UPDATE code.symbols SET valid_to=now() WHERE repo=%s AND valid_to IS NULL", (a.slug,))
+        conn.execute("UPDATE code.chunks SET valid_to=now() WHERE repo=%s AND valid_to IS NULL", (a.slug,))
+    _claude("mcp", "remove", "-s", "local", "brain", cwd=Path(row[0]))
+    print(f"unregistered {a.slug}; its rows are marked invalid (history and memory bank kept)")
+    return 0
+
+
+def cmd_reindex(a) -> int:
+    from .code.indexer import index_repo
+    from .db import connect
+    with connect() as conn:
+        row = conn.execute("SELECT root FROM code.repos WHERE slug=%s", (a.slug,)).fetchone()
+    if not row:
+        print(f"unknown repo {a.slug}")
+        return 2
+    index_repo(Path(row[0]), slug=a.slug)
+    if _models_locked():
+        from .code.embed import embed_repo
+        embed_repo(a.slug)
+    return 0
+
+
+def cmd_status(_a) -> int:
+    from .db import connect
+    from . import doctor
+    rc = doctor.run(verbose=False)
+    with connect() as conn:
+        print("\nrepos:")
+        for slug, root, at, head in conn.execute("SELECT slug, root, indexed_at, head_commit FROM code.repos ORDER BY slug"):
+            n = conn.execute("SELECT count(*), count(emb) FROM code.chunks WHERE repo=%s AND valid_to IS NULL", (slug,)).fetchone() \
+                if _has_emb(conn) else conn.execute("SELECT count(*), 0 FROM code.chunks WHERE repo=%s AND valid_to IS NULL", (slug,)).fetchone()
+            print(f"  {slug:24s} {str(at)[:16]} @{(head or '')[:8]}  chunks {n[0]} (vectors {n[1]})  {root}")
+        m = conn.execute("SELECT status, count(*) FROM brain.memory_docs GROUP BY status").fetchall()
+        print("memories:", ", ".join(f"{s} {c}" for s, c in m) or "none yet")
+        p = conn.execute("SELECT count(*) FROM brain.proposals WHERE status='open'").fetchone()[0]
+        print(f"open proposals: {p}")
+    return rc
+
+
+def _has_emb(conn) -> bool:
+    return conn.execute("SELECT 1 FROM pg_attribute WHERE attrelid='code.chunks'::regclass AND attname='emb' AND NOT attisdropped").fetchone() is not None
+
+
+def cmd_review(a) -> int:
+    from .memory import Memory
+
+    async def run():
+        m = Memory()
+        try:
+            for d in a.approve or []:
+                print(await m.decide(d, True))
+            for d in a.reject or []:
+                print(await m.decide(d, False))
+            if a.approve_all_older_than is not None:
+                from .db import aconnect
+                async with await aconnect() as conn:
+                    cur = await conn.execute(
+                        "UPDATE brain.memory_docs SET status='approved', decided_at=now(), decided_by='auto-promote' "
+                        "WHERE status='provisional' AND created_at < now() - make_interval(days => %s) RETURNING document_id",
+                        (a.approve_all_older_than,))
+                    print(f"auto-promoted {len(await cur.fetchall())}")
+            if not (a.approve or a.reject or a.approve_all_older_than is not None):
+                rows = await m.pending(100)
+                if not rows:
+                    print("nothing pending")
+                for doc, bank, kind, source, ts, content in rows:
+                    print(f"{doc}  {bank:22s} {kind:11s} {str(ts)[:16]}  {content.replace(chr(10), ' ')[:140]}")
+                print("\napprove: brain review --approve <id> ... | reject (deletes): brain review --reject <id> ...")
+        finally:
+            await m.close()
+    asyncio.run(run())
+    return 0
+
+
+def cmd_mcp_install(_a) -> int:
+    _claude("mcp", "remove", "-s", "user", "brain")
+    r = _claude("mcp", "add", "-s", "user", "-t", "http", "brain", GATEWAY_URL)
+    print("registered user-scope MCP 'brain' (global bank)" if r.returncode == 0 else f"failed: {r.stderr.strip()}")
+    return r.returncode
+
+
+def brain_hooks() -> dict:
+    """Command hooks (curl -> gateway); always exit 0 (fail open), short timeouts."""
+    def h(event: str, timeout: int) -> dict:
+        cmd = f"curl -s -m {max(1, timeout - 1)} --data-binary @- {HOOK_URL}/{event} || true"
+        return {"type": "command", "command": cmd, "timeout": timeout}
+    return {
+        "SessionStart": [{"hooks": [h("session-start", 5)]}],
+        "PreCompact": [{"hooks": [h("pre-compact", 8)]}],
+        "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [h("pre-tool", 3)]}],
+        "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash", "hooks": [h("post-tool", 3)]}],
+        "SessionEnd": [{"hooks": [h("session-end", 3)]}],
+    }
+
+
+def cmd_hooks_install(a) -> int:
+    settings = json.loads(CLAUDE_SETTINGS.read_text()) if CLAUDE_SETTINGS.exists() else {}
+    hooks = settings.setdefault("hooks", {})
+    changed = []
+    for event, entries in brain_hooks().items():
+        lst = hooks.setdefault(event, [])
+        lst[:] = [e for e in lst if not any(HOOK_URL in (x.get("command", "")) for x in e.get("hooks", []))]
+        lst.extend(entries)
+        changed.append(event)
+    if a.dry_run:
+        print(json.dumps({"hooks": {k: hooks[k] for k in changed}}, indent=1))
+        return 0
+    if CLAUDE_SETTINGS.exists():
+        bak = CLAUDE_SETTINGS.with_name(f"settings.json.bak-brain-{dt.datetime.now():%Y%m%d-%H%M%S}")
+        shutil.copy2(CLAUDE_SETTINGS, bak)
+        print(f"backup: {bak}")
+    CLAUDE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
+    CLAUDE_SETTINGS.write_text(json.dumps(settings, indent=2) + "\n")
+    print(f"installed brain hooks for: {', '.join(changed)} (existing non-brain hooks kept)")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(prog="brain", description="local brain: memory + code + docs retrieval")
+    p = argparse.ArgumentParser(prog="brain", description="local brain: memory + code + docs retrieval for Claude Code")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("doctor", help="health of every service, ports, RAM, offline check")
-    sub.add_parser("status", help="short status")
-    for planned in ["add-repo", "remove-repo", "index-doc", "review", "eval", "backup", "rebuild"]:
-        sub.add_parser(planned, help="(not implemented yet)")
+    sub.add_parser("status", help="services + repos + memory governance summary")
+    s = sub.add_parser("add-repo"); s.add_argument("path"); s.add_argument("--slug"); s.add_argument("--no-mcp", action="store_true")
+    s = sub.add_parser("remove-repo"); s.add_argument("slug")
+    s = sub.add_parser("reindex"); s.add_argument("slug")
+    s = sub.add_parser("review"); s.add_argument("--approve", nargs="*"); s.add_argument("--reject", nargs="*")
+    s.add_argument("--approve-all-older-than", type=int)
+    sub.add_parser("mcp-install")
+    s = sub.add_parser("hooks-install"); s.add_argument("--dry-run", action="store_true")
+    for planned in ["index-doc", "eval", "backup", "rebuild"]:
+        sub.add_parser(planned, help="(lands in a later phase)")
     a = p.parse_args(argv)
-    if a.cmd in ("doctor", "status"):
+    if a.cmd == "doctor":
         from . import doctor
-        return doctor.run(verbose=a.cmd == "doctor")
+        return doctor.run(verbose=True)
+    handlers = {"status": cmd_status, "add-repo": cmd_add_repo, "remove-repo": cmd_remove_repo, "reindex": cmd_reindex,
+                "review": cmd_review, "mcp-install": cmd_mcp_install, "hooks-install": cmd_hooks_install}
+    if a.cmd in handlers:
+        return handlers[a.cmd](a)
     print(f"brain {a.cmd}: not implemented yet", file=sys.stderr)
     return 2
 
