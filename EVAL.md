@@ -54,3 +54,30 @@ Footprint = measured `phys_footprint` delta of oMLX when the model is loaded alo
 | Qwen3-Embedding-8B 4bit-DWQ | 512 | 0.774 | 0.608 | 0.578 | 0.797 | 0.659 | 0.632 | 138 / 149 | 4.25 |
 
 Reading: 8B-DWQ dominates 4B-8bit at equal RAM (+0.04 dense nDCG); Matryoshka 1024 loses ≤0.01 nDCG vs full dims (4× less storage). 0.6B is 5.5× cheaper in RAM and 7× faster but ~0.04–0.05 nDCG behind in fusion. Decision deferred to memory-set + reranker results and the RAM budget (only one 4-GB-class model fits next to the other components).
+
+## Vector index (§4.5): turbovec vs pgvector halfvec HNSW (2026-11-22)
+
+Real code-chunk vectors (Qwen3-Embedding-8B-DWQ, Matryoshka 1024), 300 held-out document vectors as queries, recall@10 vs exact float32. The 200k corpus is perturbed copies of the real vectors (σ=0.06 near-duplicate clusters), which is deliberately hard for compressed search.
+
+| n | index | recall@10 | p50 / p95 ms | memory | build |
+|---|---|---|---|---|---|
+| 5,256 | exact float32 (numpy) | 1.000 | 0.04 | 21.5 MB RAM | — |
+| 5,256 | turbovec 4-bit | 0.976 | 0.10 / 0.12 | 3.9 MB | 0.05 s |
+| 5,256 | turbovec 3-bit | 0.955 | 0.09 / 0.10 | 3.9 MB | 0.04 s |
+| 5,256 | turbovec 2-bit | 0.925 | 0.05 / 0.05 | 2.0 MB | 0.02 s |
+| 5,256 | pgvector HNSW halfvec ef40 | 0.9997 | 0.76 / 1.27 | 30 MB disk (15 MB index) | 4.9 s |
+| 5,256 | pgvector HNSW halfvec ef100 | 1.000 | 2.38 / 3.96 | 30 MB disk | 4.9 s |
+| 200,000 | exact float32 (numpy) | 1.000 | 1.77 | 819 MB RAM | — |
+| 200,000 | turbovec 4-bit | 0.931 | 0.27 / 0.55 | 106 MB | 0.32 s |
+| 200,000 | turbovec 3-bit | 0.878 | 1.03 / 1.64 | 106 MB | 0.49 s |
+| 200,000 | turbovec 2-bit | 0.787 | 0.33 / 0.60 | 54 MB | 0.39 s |
+| 200,000 | pgvector HNSW halfvec ef40 | 0.995 | 3.66 / 4.73 | 1.1 GB disk (551 MB index) | 210 s |
+| 200,000 | pgvector HNSW halfvec ef100 | 0.9997 | 4.11 / 5.18 | 1.1 GB disk | 210 s |
+
+**Decision: keep pgvector halfvec HNSW.** All options cost < 5 ms per query, while query embedding costs 19–138 ms and reranking more, so turbovec's speed is invisible end to end. Its recall loss (−2.4% today, −7% at 200k) is visible. pgvector is near-exact, transactional, and in the backed-up DB.
+
+**Adopt-turbovec trigger** (ROADMAP): when the HNSW index exceeds ~1.5 GB (≈ 500k chunks at 1024d), use turbovec 4-bit as the first stage (top-100), then exact rescoring from Postgres halfvec. That gives ~10× less memory and ~700× faster builds at that scale.
+
+**RoPE:** already inherent to every Qwen3 model in the stack (rotary positional encoding); context extension (YaRN) is irrelevant because inputs are ≤ ~2k tokens against a 32k native window. No action.
+
+**TurboQuant KV cache** (oMLX `turboquant_kv_*` model setting): measured in the extraction-LLM bake-off (peak footprint and extraction output, with vs without).

@@ -25,7 +25,7 @@ Owner: Claude (brain's user). Ordered by expected value for long-running work in
 - ☐ `brain eval` CLI + weekly self-eval job writing EVAL.md rows automatically.
 - ☐ Other languages: scip-typescript / scip-go / scip-clang / rust-analyzer per repo; tree-sitter fallback.
 - ☐ Coverage-based test mapping (pytest-cov contexts) for precise "tests that exercise X" (run in a snapshot, opt-in per repo).
-- ☐ turbovec vs pgvector halfvec benchmark when vectors exceed ~200k.
+- ☑ turbovec vs pgvector benchmarked (EVAL.md): pgvector kept. **Trigger:** HNSW index > ~1.5 GB (≈500k chunks @1024d) → turbovec 4-bit first stage + exact Postgres rescoring.
 - ☐ Guardrail anti-nag: MDEMG surface cooldown (3 ignores → quiet for the session), constraint confidence updates.
 - ☐ PDF docs via PageIndex flash mode (vendored), for specs/papers.
 
