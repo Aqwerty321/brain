@@ -1,6 +1,7 @@
 """`brain doctor` / `brain status`: health of every service, ports, RAM, offline flags."""
 from __future__ import annotations
 import json, os, plistlib, re, shutil, subprocess, urllib.request
+from pathlib import Path
 from .config import SERVICES, BUDGET_STEADY_GB, BUDGET_PEAK_GB, OFFLINE_ENV, HOME, ROOT
 
 OK, WARN, FAIL = "\033[32mok\033[0m", "\033[33mwarn\033[0m", "\033[31mFAIL\033[0m"
@@ -108,6 +109,60 @@ def plist_env(label: str) -> dict:
         return plistlib.load(f).get("EnvironmentVariables", {})
 
 
+def extra_checks() -> list[tuple[str, str, str]]:
+    """(name, status, note) rows: hooks/token sanity, index staleness, backup age, governance queue."""
+    import datetime as dt
+    rows: list[tuple[str, str, str]] = []
+    # hooks installed + carrying the current token + matchers covering the guarded tools
+    settings = HOME / ".claude/settings.json"
+    try:
+        from .db import secrets
+        tok = secrets().get("BRAIN_TOKEN", "")
+        st = json.loads(settings.read_text()) if settings.exists() else {}
+        cmds = [(ev, e.get("matcher", ""), x.get("command", "")) for ev, entries in st.get("hooks", {}).items()
+                for e in entries for x in e.get("hooks", []) if "127.0.0.1:7777/hooks" in x.get("command", "")]
+        if not cmds:
+            rows.append(("hooks", WARN, "brain hooks not installed (brain install)"))
+        else:
+            stale_tok = [ev for ev, _m, c in cmds if tok and tok not in c]
+            pre = " ".join(m for ev, m, _c in cmds if ev == "PreToolUse")
+            post = " ".join(m for ev, m, _c in cmds if ev == "PostToolUse")
+            missing = [t for t, m in (("mcp__brain__retain", pre), ("Bash", pre), ("Edit", pre), ("WebFetch", post), ("mcp__", post)) if t not in m]
+            ok = not stale_tok and not missing
+            rows.append(("hooks", OK if ok else FAIL, f"{len(cmds)} brain hooks" + (f"; STALE TOKEN in {stale_tok}" if stale_tok else "")
+                         + (f"; matchers miss {missing}" if missing else "")))
+    except Exception as e:
+        rows.append(("hooks", WARN, f"cannot read settings: {e}"))
+    # index staleness + governance queue
+    try:
+        from .db import connect
+        with connect() as conn:
+            for slug, root, head in conn.execute("SELECT slug, root, head_commit FROM code.repos WHERE slug NOT LIKE 'eval-%%' ORDER BY slug"):
+                if not head or not Path(root, ".git").exists():
+                    continue
+                behind = _run(["git", "-C", root, "rev-list", "--count", f"{head}..HEAD"]).strip() or "?"
+                dirty = len([l for l in _run(["git", "-C", root, "status", "--porcelain"]).splitlines() if l.strip()])
+                stale = behind not in ("0", "?")
+                rows.append((f"index:{slug}", WARN if stale else OK, f"{behind} commits since index, {dirty} uncommitted files"
+                             + (" (brain reindex)" if stale else "")))
+            q = dict(conn.execute("SELECT status, count(*) FROM brain.memory_docs GROUP BY status").fetchall())
+            props = conn.execute("SELECT count(*) FROM brain.proposals WHERE status='open'").fetchone()[0]
+            failed = conn.execute("SELECT count(*) FROM brain.events WHERE status='failed'").fetchone()[0]
+            rows.append(("governance", WARN if q.get("quarantined") or failed else OK,
+                         f"provisional {q.get('provisional', 0)}, quarantined {q.get('quarantined', 0)}, approved {q.get('approved', 0)}, "
+                         f"open proposals {props}, failed events {failed}"))
+    except Exception as e:
+        rows.append(("db", FAIL, f"query failed: {e}"))
+    # backup age
+    dumps = sorted((ROOT / "backups").glob("brain-*.dump"))
+    if not dumps:
+        rows.append(("backup", WARN, "no pg_dump yet (brain backup)"))
+    else:
+        age_h = (dt.datetime.now().timestamp() - dumps[-1].stat().st_mtime) / 3600
+        rows.append(("backup", OK if age_h < 30 else WARN, f"latest {dumps[-1].name} ({age_h:.0f} h old, {len(dumps)} kept)"))
+    return rows
+
+
 def run(verbose: bool = True) -> int:
     failures = 0
     total_rss = 0.0
@@ -170,6 +225,10 @@ def run(verbose: bool = True) -> int:
         except Exception:
             ids = []
         print(f"  {'models':10s} {OK:15s} {len(ids)} discovered: {', '.join(ids) or '-'}")
+    for name, st, note in extra_checks():
+        if st == FAIL:
+            failures += 1
+        print(f"  {name:10s} {st:15s} {note}")
     print("\nhealthy" if failures == 0 else f"\n{failures} problem(s)")
     return 1 if failures else 0
 
