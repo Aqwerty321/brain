@@ -198,6 +198,91 @@ def cmd_hooks_install(a) -> int:
     return 0
 
 
+CLAUDE_MD = Path.home() / ".claude/CLAUDE.md"
+SKILLS_SRC = Path.home() / "brain/skills"
+SKILLS_DST = Path.home() / ".claude/skills"
+BEGIN, END = "<!-- brain:begin (managed by `brain install`; edit ~/brain/config/CLAUDE.global.md) -->", "<!-- brain:end -->"
+AGENTS = ["com.brain.omlx", "com.brain.hindsight", "com.brain.gateway", "com.brain.nightly"]
+
+
+def _backup(p: Path) -> None:
+    if p.exists():
+        bak = p.with_name(f"{p.name}.bak-brain-{dt.datetime.now():%Y%m%d-%H%M%S}")
+        shutil.copy2(p, bak)
+        print(f"  backup {bak}")
+
+
+def cmd_install(a) -> int:
+    """Install brain into this Mac's Claude Code: services, MCP, hooks, global CLAUDE.md block, skills."""
+    plan = [
+        f"LaunchAgents: {', '.join(AGENTS)} (scripts/install-launchd.sh)",
+        "user-scope MCP 'brain' -> http://127.0.0.1:7777/mcp",
+        f"hooks in {CLAUDE_SETTINGS} (merged; existing non-brain hooks kept)",
+        f"managed block in {CLAUDE_MD} from config/CLAUDE.global.md",
+        f"skills symlinked into {SKILLS_DST}: " + ", ".join(p.name for p in sorted(SKILLS_SRC.iterdir()) if p.is_dir()),
+    ]
+    print("brain install plan:\n  - " + "\n  - ".join(plan))
+    if a.dry_run:
+        return 0
+    subprocess.run([str(Path.home() / "brain/scripts/install-launchd.sh"), *AGENTS], check=False)
+    cmd_mcp_install(a)
+    cmd_hooks_install(argparse.Namespace(dry_run=False))
+    block = f"{BEGIN}\n{(Path.home() / 'brain/config/CLAUDE.global.md').read_text().strip()}\n{END}\n"
+    text = CLAUDE_MD.read_text() if CLAUDE_MD.exists() else ""
+    _backup(CLAUDE_MD)
+    if BEGIN.split(" (")[0] in text:
+        import re as _re
+        text = _re.sub(r"<!-- brain:begin.*?<!-- brain:end -->\n?", block, text, flags=_re.S)
+    else:
+        text = (text.rstrip() + "\n\n" if text.strip() else "") + block
+    CLAUDE_MD.parent.mkdir(parents=True, exist_ok=True)
+    CLAUDE_MD.write_text(text)
+    print(f"  wrote managed block in {CLAUDE_MD}")
+    SKILLS_DST.mkdir(parents=True, exist_ok=True)
+    for src in sorted(SKILLS_SRC.iterdir()):
+        if not src.is_dir():
+            continue
+        dst = SKILLS_DST / src.name
+        if dst.is_symlink() and dst.resolve() == src.resolve():
+            continue
+        if dst.exists() or dst.is_symlink():
+            print(f"  skip skill {src.name}: {dst} exists and is not brain's")
+            continue
+        dst.symlink_to(src)
+        print(f"  linked skill {src.name}")
+    print("done. Restart Claude Code sessions to pick up MCP + hooks + CLAUDE.md + skills.")
+    return 0
+
+
+def cmd_uninstall(a) -> int:
+    """Remove only what `brain install` added (hooks, MCP entry, CLAUDE.md block, skill links, LaunchAgents).
+    Never deletes data (Postgres, mirror, backups, models stay)."""
+    if a.dry_run:
+        print("would remove: brain hooks, user MCP 'brain', CLAUDE.md managed block, brain skill symlinks, LaunchAgents " + ", ".join(AGENTS))
+        return 0
+    if CLAUDE_SETTINGS.exists():
+        _backup(CLAUDE_SETTINGS)
+        st = json.loads(CLAUDE_SETTINGS.read_text())
+        for ev, entries in list(st.get("hooks", {}).items()):
+            st["hooks"][ev] = [e for e in entries if not any(HOOK_URL in x.get("command", "") for x in e.get("hooks", []))]
+            if not st["hooks"][ev]:
+                del st["hooks"][ev]
+        CLAUDE_SETTINGS.write_text(json.dumps(st, indent=2) + "\n")
+    _claude("mcp", "remove", "-s", "user", "brain")
+    if CLAUDE_MD.exists():
+        import re as _re
+        _backup(CLAUDE_MD)
+        CLAUDE_MD.write_text(_re.sub(r"\n*<!-- brain:begin.*?<!-- brain:end -->\n?", "\n", CLAUDE_MD.read_text(), flags=_re.S))
+    for dst in SKILLS_DST.iterdir() if SKILLS_DST.exists() else []:
+        if dst.is_symlink() and str(dst.resolve()).startswith(str(SKILLS_SRC)):
+            dst.unlink()
+    import os as _os
+    for label in AGENTS:
+        subprocess.run(["launchctl", "bootout", f"gui/{_os.getuid()}/{label}"], capture_output=True)
+    print("uninstalled brain integration (data kept). Postgres stays managed by `brew services`.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="brain", description="local brain: memory + code + docs retrieval for Claude Code")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -213,6 +298,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--slug")
     s.add_argument("--dry-run", action="store_true", help="show the profile and backfill plan, change nothing")
     s.add_argument("--no-backfill", action="store_true")
+    s = sub.add_parser("install", help="services + MCP + hooks + CLAUDE.md block + skills (backs up first)")
+    s.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("uninstall", help="remove only what install added; never deletes data")
+    s.add_argument("--dry-run", action="store_true")
     sub.add_parser("mcp-install")
     s = sub.add_parser("hooks-install"); s.add_argument("--dry-run", action="store_true")
     sub.add_parser("backup", help="export the Markdown mirror (git) + pg_dump (14 dailies)")
@@ -263,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
         from .maintenance import nightly
         print(json.dumps(nightly(), indent=1, default=str))
         return 0
-    handlers = {"status": cmd_status, "add-repo": cmd_add_repo, "remove-repo": cmd_remove_repo, "reindex": cmd_reindex,
+    handlers = {"install": cmd_install, "uninstall": cmd_uninstall, "status": cmd_status, "add-repo": cmd_add_repo, "remove-repo": cmd_remove_repo, "reindex": cmd_reindex,
                 "review": cmd_review, "mcp-install": cmd_mcp_install, "hooks-install": cmd_hooks_install}
     if a.cmd in handlers:
         return handlers[a.cmd](a)
