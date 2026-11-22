@@ -4,7 +4,7 @@ Eval set: eval/data/recall_<repo>.jsonl, questions answered by the repo's own ru
 answer keyphrases (any-of; matched on lower-cased, whitespace- and markdown-normalised text so a paraphrased
 memory fact can still hit). Sweeps the ranking knobs that server.recall_cfg() reads per call:
   python -m brain_eval.recall_bench --repo stratakinesis --configs 0.95,6,8:400:0 0.95,6,8:400:1 0.95,12,20:400:1
-config = <gate mass,min,max>:<rerank chars>:<passage 0|1>
+config = <gate mass,min,max>:<rerank chars>:<passage 0|1>[:<docs rank ts_rank|ts_rank_cd>]
 Reports hit@1/3/5, MRR (within the reranked pool), pool hit (answer anywhere in the arms' candidates: the
 ceiling any gate/rerank can reach), and end-to-end latency p50/p95 (arms + rerank, no rendering).
 Does not log activations (no Hebbian side effects).
@@ -39,8 +39,9 @@ def hit(text: str, expect: list[str]) -> bool:
 
 
 async def run_config(rows: list[dict], repo: str, cfg: str) -> dict:
-    gate, chars, passage = cfg.split(":")
-    os.environ.update(BRAIN_RECALL_GATE=gate, BRAIN_RECALL_RERANK_CHARS=chars, BRAIN_RECALL_PASSAGE=passage)
+    gate, chars, passage, *rest = cfg.split(":")
+    os.environ.update(BRAIN_RECALL_GATE=gate, BRAIN_RECALL_RERANK_CHARS=chars, BRAIN_RECALL_PASSAGE=passage,
+                      BRAIN_DOCS_RANK=rest[0] if rest else "ts_rank_cd")
     per, lat = [], []
     for r in rows:
         t0 = time.perf_counter()

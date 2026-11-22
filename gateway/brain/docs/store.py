@@ -134,11 +134,17 @@ def or_query(query: str) -> str:
     return " | ".join(dict.fromkeys(terms)) or "zzzznomatch"
 
 
+DOCS_RANK = {"ts_rank": "ts_rank(n.tsv, q, 1)", "ts_rank_cd": "ts_rank_cd(n.tsv, q, 1)"}
+
+
 def search_nodes(conn, query: str, repo: str | None, k: int = 15) -> list[tuple]:
-    """Full-text over node titles (A) + text (B), english stemming, OR of query terms; repo + global docs."""
+    """Full-text over node titles (A) + text (B), english stemming, OR of query terms; repo + global docs.
+    Ranking: BRAIN_DOCS_RANK (EVAL.md 'recall'): ts_rank or ts_rank_cd, both with log-length normalisation."""
+    import os
+    rank = DOCS_RANK.get(os.getenv("BRAIN_DOCS_RANK", "ts_rank_cd"), DOCS_RANK["ts_rank_cd"])
     return conn.execute(
-        """SELECT d.id, n.node_id, d.title, n.title, coalesce(n.summary, n.lead), d.rel_path, n.start_line, n.end_line,
-                  ts_rank_cd(n.tsv, q, 1) AS r, left(n.text, 1500)
+        f"""SELECT d.id, n.node_id, d.title, n.title, coalesce(n.summary, n.lead), d.rel_path, n.start_line, n.end_line,
+                  {rank} AS r, left(n.text, 1500)
            FROM docs.nodes n JOIN docs.documents d ON d.id = n.doc_id, to_tsquery('english', %s) q
            WHERE d.valid_to IS NULL AND (d.repo IS NOT DISTINCT FROM %s OR d.repo IS NULL) AND n.tsv @@ q
            ORDER BY r DESC LIMIT %s""", (or_query(query), repo, k)).fetchall()

@@ -87,9 +87,15 @@ def _short(t: str, n: int) -> str:
     return t if len(t) <= n else t[: n - 1] + "…"
 
 
-def recall_cfg() -> dict:
-    """Recall ranking knobs (read per call so evals can sweep them). Defaults = EVAL.md 'recall' decision."""
-    g = [float(x) for x in os.getenv("BRAIN_RECALL_GATE", "0.95,6,8").split(",")]
+RECALL_DEPTHS = {"fast": "0.95,6,8", "deep": "0.95,40,50"}
+
+
+def recall_cfg(depth: str = "auto") -> dict:
+    """Recall ranking knobs (read per call so evals can sweep them). Defaults = EVAL.md 'recall' decision.
+    depth: auto = the configured default gate (BRAIN_RECALL_GATE); fast / deep = fixed gates (deep reranks
+    ~50 candidates: the master prompt's top-50, for when missing a rule would be costly)."""
+    spec = RECALL_DEPTHS.get(depth) or os.getenv("BRAIN_RECALL_GATE", "0.95,6,8")
+    g = [float(x) for x in spec.split(",")]
     return {"gate": (g[0], int(g[1]), int(g[2])), "chars": int(os.getenv("BRAIN_RECALL_RERANK_CHARS", "400")),
             "passage": os.getenv("BRAIN_RECALL_PASSAGE", "1") == "1"}
 
@@ -145,7 +151,8 @@ async def recall_candidates(query: str, scope: str, repo: str | None) -> list[di
             log.warning("docs arm failed: %s", e)
             return []
         return [{"layer": "docs", "id": f"{r[0]}:{r[1]}", "text": f"{r[2]} › {r[3]}\n{r[9]}",
-                 "display": f"{r[2]} › {r[3]}  ({r[5]}:{r[6]}-{r[7]}) doc_read('{r[0]}:{r[1]}')" + (f" — {_short(r[4], 140)}" if r[4] else ""),
+                 "display": f"{r[2]} › {r[3]}  ({r[5]}:{r[6]}-{r[7]}) doc_read('{r[0]}:{r[1]}')",
+                 "lead": r[4] or "",
                  "rank": i} for i, r in enumerate(rows)]
 
     arms = [mem_arm(b) for b in banks(scope, repo)] + [code_arm(), docs_arm()]
@@ -196,12 +203,12 @@ def best_passage(text: str, query: str, chars: int) -> str:
     return head + "\n" + best
 
 
-async def rank_candidates(query: str, cands: list[dict]) -> tuple[list[dict], float]:
+async def rank_candidates(query: str, cands: list[dict], depth: str = "auto") -> tuple[list[dict], float]:
     """Status prefilter -> RRF across arms (k=60) -> MDEMG sparse gate -> ONE cross-encoder rerank -> score.
     Quarantined/rejected memories are dropped BEFORE the gate so they never take a rerank slot."""
     mem: Memory = STATE["memory"]
     models: Models = STATE["models"]
-    cfg = recall_cfg()
+    cfg = recall_cfg(depth)
     from .code.gate import sparse_gate
     statuses = await mem.statuses([c["doc"] for c in cands if c.get("doc")])
     cands = [c for c in cands if statuses.get(c.get("doc") or "", "approved") not in ("quarantined", "rejected")]
@@ -212,6 +219,8 @@ async def rank_candidates(query: str, cands: list[dict]) -> tuple[list[dict], fl
     active, _dropped = sparse_gate([(str(i), c["rrf"]) for i, c in enumerate(ordered[: max(40, cfg["gate"][2])])], *cfg["gate"])
     pool = [ordered[int(i)] for i, _ in active]
     texts = [best_passage(c["text"], query, cfg["chars"]) if cfg["passage"] else c["text"][: cfg["chars"]] for c in pool]
+    for c, t in zip(pool, texts):
+        c["passage"] = t
     t_rr = time.perf_counter()
     try:
         scores = await models.rerank(query, texts)
@@ -226,14 +235,15 @@ async def rank_candidates(query: str, cands: list[dict]) -> tuple[list[dict], fl
     return pool, rerank_ms
 
 
-async def fused_recall(query: str, scope: str, repo: str | None, token_budget: int, session_id: str | None = None) -> str:
+async def fused_recall(query: str, scope: str, repo: str | None, token_budget: int, session_id: str | None = None,
+                       depth: str = "auto") -> str:
     t0 = time.perf_counter()
     cands = await recall_candidates(query, scope, repo)
     arms_ms = (time.perf_counter() - t0) * 1000
     layer_counts = {L: sum(1 for c in cands if c["layer"] == L) for L in ("memory", "code", "docs")}
     if not cands:
         return f"recall: nothing found for {query!r} (scope={scope}, repo={repo or '-'})"
-    pool, rerank_ms = await rank_candidates(query, cands)
+    pool, rerank_ms = await rank_candidates(query, cands, depth)
     lines, used = [], 0
     budget_chars = token_budget * 4
     for c in pool:
@@ -243,6 +253,11 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
             line = f"- [mem {c['bank']} {c.get('type') or ''} {when}{flag} id:{c['id'][:12]}] {_short(c['text'], 400)}"
         else:
             line = f"- [{c['layer']}] {c['display']}"
+            if c["layer"] == "docs":
+                # show the passage the reranker matched (often the answer), not the section's first lines
+                body = c.get("passage", "").partition("\n")[2] if c.get("passage") else c.get("lead", "")
+                if body:
+                    line += f" — {_short(body, 260)}"
         if used + len(line) > budget_chars:
             break
         lines.append(line)
@@ -296,12 +311,16 @@ mcp = MCPServer(name="brain", instructions=INSTRUCTIONS, lifespan=lifespan)
 
 
 @mcp.tool(structured_output=False)
-async def recall(query: str, scope: str = "auto", token_budget: int = 1500, repo: str | None = None, ctx: Context = None) -> str:
+async def recall(query: str, scope: str = "auto", token_budget: int = 1500, repo: str | None = None,
+                 depth: str = "auto", ctx: Context = None) -> str:
     """Retrieve relevant memories (decisions, constraints, preferences, facts), code and docs for a query.
     scope: auto (repo + global when in a repo) | repo | global. repo: the repo slug from the session-start
-    brief (defaults to the X-Brain-Repo header). token_budget caps the answer size."""
+    brief (defaults to the X-Brain-Repo header). token_budget caps the answer size.
+    depth: auto (default) | fast (rerank ~8 candidates) | deep (rerank ~50, ~0.5 s more): use deep before a
+    risky or wide-reaching change, when missing a rule or decision would be costly."""
     repo = repo or header_repo(ctx)
-    return await fused_recall(query, scope, repo, max(200, min(token_budget, 6000)))
+    return await fused_recall(query, scope, repo, max(200, min(token_budget, 6000)),
+                              depth=depth if depth in ("auto", "fast", "deep") else "auto")
 
 
 @mcp.tool(structured_output=False)

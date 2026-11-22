@@ -8,9 +8,11 @@ Owner: Claude (brain's user). Ordered by expected value for long-running work in
 - ☑ Install: gateway LaunchAgent, user-scope MCP `brain`, hooks (`brain hooks-install`), global CLAUDE.md section, skills.
 - ☑ Indexed: stratakinesis, graphkv, brain (+ auto-bootstrap on first session). ◐ Backfills (ADR decisions, rule sections, past sessions) through the locked LLM.
 - ☑ Nightly LaunchAgent (03:30): reindex dirty repos, Hebbian prune, auto-promote provisional (>7 d), mirror export, pg_dump (14 dailies).
-- ☐ Offline proof (Wi-Fi off), reboot test, RAM budget test.
+- ◐ RAM budget test done (EVAL.md). Offline proof and reboot test: scripts ready (`scripts/offline-proof.sh`, `scripts/reboot-check.sh`); need the user (Wi-Fi off / reboot).
 
 ## Next (quality)
+- ◐ Recall depth: the gate (top 8) drops answers the arms found (EVAL.md 'recall quality'); user to choose the default from the trade-off table. Then: docs arm `ts_rank` vs `ts_rank_cd` A/B inside the fused pipeline; a two-tier `depth` parameter if the default stays fast.
+- ☐ Recall eval for brain + graphkv (only stratakinesis has one); grow each set from real misses (activations whose top hit I didn't use).
 - ☑ Rerank stage in `code_context` (MDEMG gate → Qwen3-Reranker-0.6B → normalised blend, adaptive skip on consensus). ☐ Re-test PPR as a pool-recall arm under rerank.
 - ☐ Real-usage eval: replay `brain.activations` + `brain.evidence_use` (what I actually opened/edited after each retrieval) as ground truth. Replaces the synthetic set over time.
 - ☐ Superseded memories: label selected/superseded (CRE pattern) + supersession proposals on retain; LongMemEval knowledge-update accuracy as the metric.

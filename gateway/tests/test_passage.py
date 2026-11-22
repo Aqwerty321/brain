@@ -28,3 +28,12 @@ def test_short_text_unchanged():
 def test_no_overlap_falls_back_to_the_start():
     out = best_passage(SECTION, "zzz qqq", 120)
     assert out.startswith("AGENTS.md — Strata › Commits and branches\n- Use Conventional Commits")
+
+
+def test_recall_depth_gates(monkeypatch):
+    from brain.server import recall_cfg
+    monkeypatch.setenv("BRAIN_RECALL_GATE", "0.95,16,24")
+    assert recall_cfg()["gate"] == (0.95, 16, 24)          # auto = configured default
+    assert recall_cfg("fast")["gate"] == (0.95, 6, 8)
+    assert recall_cfg("deep")["gate"] == (0.95, 40, 50)
+    assert recall_cfg("bogus")["gate"] == (0.95, 16, 24)
