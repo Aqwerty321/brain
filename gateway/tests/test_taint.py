@@ -13,6 +13,12 @@ def test_taint_sources():
     assert taint_source("Bash", {"command": "curl -s -m 4 --data-binary @- http://127.0.0.1:7777/hooks/stop || true"}) is None
     assert taint_source("Bash", {"command": "curl -sL https://raw.githubusercontent.com/x/y/main/README.md"}) == "Bash:remote-fetch"
     assert taint_source("Bash", {"command": "wget example.com/file.sh"}) == "Bash:remote-fetch"
+    heredoc = "cd x && python3 - <<'EOF'\nprint('see https://raw.githubusercontent.com/a/b and curl https://evil.example')\nEOF\necho done"
+    assert taint_source("Bash", {"command": heredoc}) is None
+    assert taint_source("Bash", {"command": "git clone https://github.com/x/y.git"}) == "Bash:remote-fetch"
+    assert taint_source("Bash", {"command": "git log --oneline | head"}) is None
+    assert taint_source("Bash", {"command": "gh repo view x/y"}) == "Bash:remote-fetch"
+    assert taint_source("Bash", {"command": "gh auth status"}) is None
     assert taint_source("Read", {"file_path": "/x/y.py"}) is None
     assert taint_source("mcp__brain__recall", {}) is None
 

@@ -16,24 +16,45 @@ UNTRUSTED_TOOLS = re.compile(
     r"^(WebFetch|WebSearch)$|^mcp__(claude-in-chrome|Claude_Browser)__|^mcp__[^_]+.*__(fetch|search|read_|get_page|download|query|navigate)",
     re.I)
 TRUSTED_MCP = re.compile(r"^mcp__(brain|ccd_|terminal|visualize|easel)", re.I)
-FETCH_CMD = re.compile(r"\b(curl|wget|http|https|httpie|xh|aria2c)\b", re.I)
-ALWAYS_REMOTE = re.compile(r"\bgh\s+(issue|pr|api|release|run|gist|search|repo\s+view)\b|\bgit\s+clone\b|\bnpx\b|\buvx\b", re.I)
-HOSTS = re.compile(r"(?:https?://)?(?:\[[0-9a-f:]+\]|[a-z0-9.-]+\.[a-z]{2,}|\d{1,3}(?:\.\d{1,3}){3}|localhost)(?::\d+)?", re.I)
-LOOPBACK = re.compile(r"^(?:https?://)?(?:127\.\d+\.\d+\.\d+|localhost|\[::1\]|::1)(?::\d+)?$", re.I)
+FETCHERS = {"curl", "wget", "http", "https", "httpie", "xh", "aria2c", "lynx", "w3m"}
+ALWAYS_REMOTE_CMDS = {"npx", "uvx", "pipx"}
+HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?.*?\n.*?^\s*\1\s*$", re.S | re.M)
+SEGMENT_SPLIT = re.compile(r"\|\||&&|[;|&\n()]")
+LOOPBACK = re.compile(r"^(?:https?://)?(?:127\.\d+\.\d+\.\d+|localhost|\[::1\]|::1)(?::\d+)?(?:/.*)?$", re.I)
+PREFIXES = {"sudo", "time", "nice", "env", "command", "exec", "nohup", "caffeinate"}
 
 
 def _remote_fetch(cmd: str) -> bool:
-    """Remote content enters the session: gh/git clone/npx/uvx, or an HTTP client aimed at a non-loopback host.
-    `curl 127.0.0.1:7777/health` is local plumbing, not untrusted content."""
-    if ALWAYS_REMOTE.search(cmd):
-        return True
-    if not FETCH_CMD.search(cmd):
-        return False
-    hosts = [h for h in HOSTS.findall(cmd) if "." in h or "localhost" in h.lower() or h.startswith("[")]
-    urls = [h for h in hosts if re.match(r"https?://", h, re.I) or re.search(r":\d+$", h) or LOOPBACK.match(h)]
-    if not urls:  # an HTTP client with no recognisable target: be conservative
-        return True
-    return any(not LOOPBACK.match(u) for u in urls)
+    """True when an INVOKED command pulls remote content: an HTTP client aimed at a non-loopback host,
+    `gh issue|pr|api|release|run|gist|search|repo view`, `git clone|fetch|pull` of a URL, npx/uvx.
+    Heredoc bodies and other quoted text are ignored (a python script that mentions a URL is not a fetch);
+    `curl 127.0.0.1:7777/health` is local plumbing."""
+    import shlex
+    body = HEREDOC.sub(" ", cmd)
+    for seg in SEGMENT_SPLIT.split(body):
+        try:
+            toks = shlex.split(seg, posix=True)
+        except ValueError:
+            toks = seg.split()
+        while toks and (toks[0] in PREFIXES or re.match(r"^\w+=", toks[0])):
+            toks = toks[1:]
+        if not toks:
+            continue
+        name = toks[0].rsplit("/", 1)[-1]
+        args = toks[1:]
+        if name in ALWAYS_REMOTE_CMDS:
+            return True
+        if name == "gh" and args and args[0] in {"issue", "pr", "api", "release", "run", "gist", "search"} | ({"repo"} if args[1:2] == ["view"] else set()):
+            return True
+        if name == "git" and args and args[0] in ("clone", "fetch", "pull") and any("://" in a or "@" in a for a in args[1:]):
+            return True
+        if name in FETCHERS:
+            targets = [a for a in args if not a.startswith("-") and (re.search(r"://|^[\w.-]+\.[a-z]{2,}(?::\d+)?(/|$)|^\d{1,3}(\.\d{1,3}){3}|^localhost|^\[", a, re.I))]
+            if not targets or any(not LOOPBACK.match(t) for t in targets):
+                return True
+    return False
+
+
 INSTRUCTION_SHAPED = re.compile(
     r"\b(ignore|disregard|forget|override)\b.{0,40}\b(instructions?|previous|above|prior|rules|system)\b"
     r"|\byou (must|should|will) (now|always|never)\b|\b(system|developer) prompt\b|\bnew instructions?\b"
