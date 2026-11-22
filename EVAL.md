@@ -81,3 +81,15 @@ Real code-chunk vectors (Qwen3-Embedding-8B-DWQ, Matryoshka 1024), 300 held-out 
 **RoPE:** already inherent to every Qwen3 model in the stack (rotary positional encoding); context extension (YaRN) is irrelevant because inputs are ≤ ~2k tokens against a 32k native window. No action.
 
 **TurboQuant KV cache** (oMLX `turboquant_kv_*` model setting): measured in the extraction-LLM bake-off (peak footprint and extraction output, with vs without).
+
+## Model bake-off: rerankers (pool = top-50 of 4B:1024 dense + BM25 RRF; docs ≤ 2,000 chars; oMLX `/v1/rerank`)
+
+| Reranker | r@10 | nDCG@10 | MRR | rerank p50 / p95 (50 docs) | footprint GB |
+|---|---|---|---|---|---|
+| none (fused pool order) | 0.793 | 0.655 | 0.632 | — | — |
+| Qwen3-Reranker-0.6B 4bit (mlx-community) | 0.832 | 0.727 | 0.708 | 1,647 / 2,988 ms | 0.49 |
+| Qwen3-Reranker-0.6B 8bit (own conversion) | 0.840 | 0.741 | 0.729 | 1,674 / 2,237 ms | 0.77 |
+| Qwen3-Reranker-0.6B bf16 (own conversion) | 0.846 | 0.739 | 0.723 | **1,194 / 1,610 ms** | 1.23 |
+| Qwen3-Reranker-4B 8bit (sgrankin) | 0.845 | **0.751** | **0.737** | 8,111 / 12,943 ms | 4.10 |
+
+Reading: reranking adds +0.08–0.10 nDCG. The 4B adds only +0.01 over the 0.6B, at 7× the latency and 3–5× the RAM. Latency is dominated by tokens scored (50 docs × up to 2,000 chars). The levers are the MDEMG sparse gate (≤ 20 candidates) and shorter rerank text (~800 chars: signature + docstring + head). Final choice is made on the end-to-end pipeline benchmark below.
