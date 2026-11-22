@@ -125,3 +125,45 @@ def nightly() -> dict:
     out["mirror"] = export_mirror()
     out["backup"] = pg_backup()
     return out
+
+
+def rebuild(verbose: bool = True) -> dict:
+    """Recreate every index from the Markdown mirror + source repos into the database selected by
+    BRAIN_PG_DSN (use a scratch DB to test). Code graph, chunks, BM25, docs trees are re-derived from
+    the repos; learned edges are restored from mirror/code/<repo>/learned_edges.tsv; vectors are
+    re-embedded if models are locked. Memories (mirror/memories) are re-retained by `rebuild_memories`."""
+    from .code.indexer import index_repo
+    from .docs.store import index_repo_docs
+    from .migrate import migrate
+    out: dict = {"migrations": migrate(verbose=False), "repos": {}}
+    for repo_json in sorted((MIRROR / "code").glob("*/repo.json")):
+        meta = json.loads(repo_json.read_text())
+        slug, root = meta["slug"], Path(meta["root"])
+        if not root.is_dir():
+            out["repos"][slug] = "source missing"
+            continue
+        rep = index_repo(root, slug=slug, verbose=False)
+        docs = index_repo_docs(root, slug)
+        restored = 0
+        tsv = repo_json.parent / "learned_edges.tsv"
+        if tsv.exists():
+            rows = []
+            for line in tsv.read_text().splitlines()[1:]:
+                src, dst, kind, w, cnt, ev, last = (line.split("\t") + [""] * 7)[:7]
+                rows.append((slug, src, dst, kind, float(w or 0), int(cnt or 1), int(ev or 0), last or None))
+            with connect() as conn, conn.cursor() as cur:
+                cur.executemany(
+                    """INSERT INTO code.edges (repo, src, dst, kind, weight, count, evidence, last_activated)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (repo, src, dst, kind) DO UPDATE SET
+                       weight=EXCLUDED.weight, count=EXCLUDED.count, evidence=EXCLUDED.evidence, last_activated=EXCLUDED.last_activated""",
+                    rows)
+            restored = len(rows)
+        from .models import cfg as mcfg
+        if mcfg().get("locked"):
+            from .code.embed import embed_repo
+            embed_repo(slug, verbose=False)
+        out["repos"][slug] = {"symbols": rep.symbols, "chunks": rep.chunks_written, "edges": rep.edges,
+                              "docs": docs["docs"], "learned_edges_restored": restored}
+    if verbose:
+        print(json.dumps(out, indent=1))
+    return out

@@ -284,7 +284,11 @@ def index_repo(root: Path, slug: str | None = None, exclude: list[str] | None = 
 
 
 def bm25_path(slug: str) -> Path:
-    return VAR / "index" / slug / "bm25"
+    """Derived index files are keyed by database AND repo: a rebuild into a scratch DB must never
+    overwrite the live index (chunk ids differ between databases)."""
+    from ..db import dsn
+    db = dsn().rsplit("/", 1)[-1].split("?")[0]
+    return VAR / "index" / db / slug / "bm25"
 
 
 def build_bm25(slug: str) -> BM25Index:

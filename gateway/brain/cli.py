@@ -214,7 +214,9 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("eval", help="run evals: code (real code_context pipeline on the code set)")
     s.add_argument("suite", nargs="?", default="code", choices=["code"])
     s.add_argument("--label", default="cli")
-    for planned in ["index-doc", "rebuild"]:
+    s = sub.add_parser("rebuild", help="recreate indexes from mirror + repos into BRAIN_PG_DSN (test on a scratch DB)")
+    s.add_argument("--scratch", action="store_true", help="target the brain_scratch database")
+    for planned in ["index-doc"]:
         sub.add_parser(planned, help="(lands in a later phase)")
     a = p.parse_args(argv)
     if a.cmd == "doctor":
@@ -233,6 +235,15 @@ def main(argv: list[str] | None = None) -> int:
         for t in ("symbol", "callers", "locate", "handled"):
             if t in m:
                 print(f"  {t:8s} recall@10 {m[t]['recall@10']:.3f}  nDCG@10 {m[t]['ndcg@10']:.3f}  (n={m[t]['n']})")
+        return 0
+    if a.cmd == "rebuild":
+        import os
+        if a.scratch:
+            from .db import dsn
+            os.environ["BRAIN_PG_DSN"] = dsn().rsplit("/", 1)[0] + "/brain_scratch"
+            dsn.cache_clear()
+        from .maintenance import rebuild
+        rebuild()
         return 0
     if a.cmd == "backup":
         from .maintenance import export_mirror, pg_backup
