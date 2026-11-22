@@ -211,12 +211,29 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("hooks-install"); s.add_argument("--dry-run", action="store_true")
     sub.add_parser("backup", help="export the Markdown mirror (git) + pg_dump (14 dailies)")
     sub.add_parser("nightly", help="reindex, prune, auto-promote, mirror, backup")
-    for planned in ["index-doc", "eval", "rebuild"]:
+    s = sub.add_parser("eval", help="run evals: code (real code_context pipeline on the code set)")
+    s.add_argument("suite", nargs="?", default="code", choices=["code"])
+    s.add_argument("--label", default="cli")
+    for planned in ["index-doc", "rebuild"]:
         sub.add_parser(planned, help="(lands in a later phase)")
     a = p.parse_args(argv)
     if a.cmd == "doctor":
         from . import doctor
         return doctor.run(verbose=True)
+    if a.cmd == "eval":
+        r = subprocess.run([sys.executable, "-m", "brain_eval.eval_code_context", "--label", a.label],
+                           cwd=Path.home() / "brain/eval", capture_output=True, text=True)
+        if r.returncode != 0:
+            print(r.stderr[-2000:], file=sys.stderr)
+            return r.returncode
+        d = json.loads(r.stdout)
+        m = d["metrics"]
+        print(f"{d['name']}: recall@10 {m['all']['recall@10']:.3f}  nDCG@10 {m['all']['ndcg@10']:.3f}  MRR {m['all']['mrr']:.3f}  "
+              f"route {d['route_accuracy']:.2f}  p50 {d['latency_ms_p50']} ms  p95 {d['latency_ms_p95']} ms")
+        for t in ("symbol", "callers", "locate", "handled"):
+            if t in m:
+                print(f"  {t:8s} recall@10 {m[t]['recall@10']:.3f}  nDCG@10 {m[t]['ndcg@10']:.3f}  (n={m[t]['n']})")
+        return 0
     if a.cmd == "backup":
         from .maintenance import export_mirror, pg_backup
         print(json.dumps({"mirror": export_mirror(), "backup": pg_backup()}, indent=1))
