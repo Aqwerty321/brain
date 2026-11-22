@@ -290,6 +290,66 @@ def cmd_uninstall(a) -> int:
     return 0
 
 
+def cmd_lock_models(a) -> int:
+    """Lock the model choice everywhere it matters: config/models.json (gateway + code layer),
+    config/hindsight.env (memory layer), oMLX per-model settings (pin embedder + reranker; LLM idle-unload,
+    thinking off, optional TurboQuant KV), and an explicit last-token pooling config for the embedder.
+    Runs oMLX's own settings API in its venv; restarts oMLX (and Hindsight if loaded) to apply."""
+    import os
+    import re as _re
+    home = Path.home()
+    mj = home / "brain/config/models.json"
+    cfg = json.loads(mj.read_text())
+    cfg["embedder"]["model"], cfg["embedder"]["dims"] = a.embedder, a.dims
+    cfg["reranker"]["model"] = a.reranker
+    cfg["reranker"]["max_chars"] = a.rerank_chars
+    if a.llm:
+        cfg["extraction_llm"]["model"] = a.llm
+    cfg["locked"] = True
+    cfg["locked_at"] = dt.datetime.now().isoformat(timespec="seconds")
+    mj.write_text(json.dumps(cfg, indent=2) + "\n")
+    print(f"models.json locked: embedder {a.embedder}@{a.dims}, reranker {a.reranker} ({a.rerank_chars} chars), llm {cfg['extraction_llm']['model']}")
+    pool = home / "brain/models" / a.embedder / "1_Pooling"
+    if not (pool / "config.json").exists():
+        pool.mkdir(parents=True, exist_ok=True)
+        (pool / "config.json").write_text(json.dumps({"pooling_mode_lasttoken": True, "pooling_mode_mean_tokens": False,
+                                                      "pooling_mode_cls_token": False, "include_prompt": True}, indent=1) + "\n")
+        print(f"declared last-token pooling in {pool}/config.json")
+    hs = home / "brain/config/hindsight.env"
+    t = hs.read_text()
+    t = _re.sub(r"(?m)^HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL=.*$", f"HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL={a.embedder}", t)
+    t = _re.sub(r"(?m)^HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS=.*$", f"HINDSIGHT_API_EMBEDDINGS_OPENAI_DIMENSIONS={a.dims}", t)
+    if a.llm:
+        t = _re.sub(r"(?m)^HINDSIGHT_API_LLM_MODEL=.*$", f"HINDSIGHT_API_LLM_MODEL={a.llm}", t)
+    t = t.replace("# Models are PROVISIONAL until EVAL.md locks them", f"# Models LOCKED {cfg['locked_at']} (EVAL.md 'Model decisions')")
+    hs.write_text(t)
+    print("hindsight.env updated")
+    llms = [m for m in (a.llm, *(a.other_llms or [])) if m]
+    script = f"""
+from pathlib import Path
+from omlx.model_settings import ModelSettingsManager, ModelSettings
+m = ModelSettingsManager(Path({str(home / 'brain/omlx-base')!r}))
+def put(mid, **kw):
+    cur = m.get_settings(mid) if hasattr(m, 'get_settings') else None
+    s = cur or ModelSettings()
+    for k, v in kw.items():
+        setattr(s, k, v)
+    m.set_settings(mid, s)
+    print('  oMLX settings', mid, kw)
+put({a.embedder!r}, is_pinned=True, model_type_override='embedding')
+put({a.reranker!r}, is_pinned=True, model_type_override='reranker')
+for llm in {llms!r}:
+    put(llm, is_pinned=False, ttl_seconds={a.llm_ttl}, enable_thinking=False,
+        turboquant_kv_enabled={bool(a.turboquant)}, **({{'turboquant_kv_scheme': 'turboquant', 'turboquant_kv_bits': 4}} if {bool(a.turboquant)} else {{}}))
+"""
+    r = subprocess.run([str(home / "brain/.venvs/omlx/bin/python"), "-c", script], capture_output=True, text=True,
+                       env={**os.environ, "OMLX_BASE_PATH": str(home / "brain/omlx-base")})
+    print(r.stdout.strip() or r.stderr.strip()[-800:])
+    subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.brain.omlx"], capture_output=True)
+    print("restarted oMLX (pinned models preload on start)")
+    return 0 if r.returncode == 0 else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="brain", description="local brain: memory + code + docs retrieval for Claude Code")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -309,6 +369,11 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("uninstall", help="remove only what install added; never deletes data")
     s.add_argument("--dry-run", action="store_true")
+    s = sub.add_parser("lock-models", help="lock embedder/reranker/LLM in models.json, hindsight.env and oMLX settings")
+    s.add_argument("--embedder", required=True); s.add_argument("--dims", type=int, default=1024)
+    s.add_argument("--reranker", required=True); s.add_argument("--rerank-chars", type=int, default=800)
+    s.add_argument("--llm"); s.add_argument("--other-llms", nargs="*"); s.add_argument("--llm-ttl", type=int, default=300)
+    s.add_argument("--turboquant", action="store_true", help="TurboQuant 4-bit KV cache for the LLMs")
     sub.add_parser("mcp-install")
     s = sub.add_parser("hooks-install"); s.add_argument("--dry-run", action="store_true")
     sub.add_parser("backup", help="export the Markdown mirror (git) + pg_dump (14 dailies)")
@@ -359,7 +424,7 @@ def main(argv: list[str] | None = None) -> int:
         from .maintenance import nightly
         print(json.dumps(nightly(), indent=1, default=str))
         return 0
-    handlers = {"install": cmd_install, "uninstall": cmd_uninstall, "status": cmd_status, "add-repo": cmd_add_repo, "remove-repo": cmd_remove_repo, "reindex": cmd_reindex,
+    handlers = {"lock-models": cmd_lock_models, "install": cmd_install, "uninstall": cmd_uninstall, "status": cmd_status, "add-repo": cmd_add_repo, "remove-repo": cmd_remove_repo, "reindex": cmd_reindex,
                 "review": cmd_review, "mcp-install": cmd_mcp_install, "hooks-install": cmd_hooks_install}
     if a.cmd in handlers:
         return handlers[a.cmd](a)
