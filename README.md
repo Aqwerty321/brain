@@ -19,7 +19,7 @@ Claude Code ──MCP http://127.0.0.1:7777/mcp──► brain-gateway (8 tools 
 
 | Tool | Use |
 |---|---|
-| `code_context(query_or_symbol)` | Exact navigation. Takes a symbol (`Class.method`), "what calls X", "what breaks if I change X" / "tests for X", a stack trace or `file:line`, or a plain question. Returns verified spans (`ev:` evidence id; `fresh`/`stale`/`moved` checked against disk). |
+| `code_context(query_or_symbol)` | Exact navigation. Takes a symbol (`Class.method`), "what calls X", "what breaks if I change X" / "tests for X", "outline of <file>", "subclasses of X", a stack trace or `file:line`, or a plain question. Returns verified spans (`ev:` evidence id; `fresh`/`stale`/`moved` checked against disk). |
 | `recall(query, scope, token_budget)` | Memory + code + docs in parallel, RRF-fused, reranked **once** by the cross-encoder. Provisional memories rank slightly lower; repo items slightly higher. |
 | `retain(content, kind, scope)` | Store a fact / decision / preference / observation / constraint. Secrets are redacted or refused; stored as *provisional*. |
 | `reflect(question, scope)` | Synthesised answer over memories (local LLM). |

@@ -34,6 +34,8 @@ CALLERS_RE = re.compile(
     r"\b(what|who|which)\s+(calls|uses|invokes|references|depends on|imports|instantiates)\b|"
     r"\b(callers?|usages?|uses|references|call sites?)\s+(of|to|for)\b|\bwhere\s+(is|are)\s+.+?\s+(used|called|referenced|invoked)\b",
     re.I)
+OUTLINE_RE = re.compile(r"\b(outline|structure|symbols?|overview|what'?s|contents?)\s+(of|in)\s+[`'\"]?([\w./-]+\.\w{1,5})", re.I)
+SUBCLASS_RE = re.compile(r"\b(subclass(es)?|implementations?|implementers?|inherit(s|ing)?\s+from|derived from|children of)\b", re.I)
 IMPACT_RE = re.compile(
     r"\b(impact|blast radius|what (would|will|might|could) break|affected by|dependents? of|who depends on|"
     r"tests? (for|covering|that (cover|exercise|test|call))|which tests|safe to (change|rename|remove|delete))\b", re.I)
@@ -70,6 +72,10 @@ def identifiers(query: str) -> list[str]:
 
 
 def classify(query: str) -> str:
+    if OUTLINE_RE.search(query):
+        return "outline"
+    if SUBCLASS_RE.search(query) and identifiers(query):
+        return "subclasses"
     if FILE_LINE.search(query) or "Traceback" in query or re.search(r'File "[^"]+", line \d+', query):
         return "trace"
     if IMPACT_RE.search(query) and identifiers(query):
@@ -240,6 +246,10 @@ class CodeContext:
                 body = self._callers(conn, query, k)
             elif intent == "impact":
                 body = self._impact(conn, query)
+            elif intent == "outline":
+                body = self._outline(conn, query)
+            elif intent == "subclasses":
+                body = self._subclasses(conn, query)
             elif intent == "definition":
                 body = self._definition(conn, query, k)
                 if not body:
@@ -359,6 +369,47 @@ class CodeContext:
                 out.append("  run: pytest -q " + " ".join(cmd_targets[:30]))
             else:
                 out.append("  tests exercising it: none found via the call graph. Consider adding one before changing it.")
+        return out
+
+    def _outline(self, conn, query: str) -> list[str]:
+        """Every class/function/method of a file with exact signature and line range (no file read needed)."""
+        path = OUTLINE_RE.search(query).group(3).lstrip("./")
+        rows = conn.execute(
+            """SELECT key, kind, qualname, start_line, end_line, parent_key FROM code.symbols
+               WHERE repo=%s AND valid_to IS NULL AND (path=%s OR path LIKE %s) AND kind IN ('class','function','method')
+               ORDER BY path, start_line""", (self.slug, path, f"%/{path}")).fetchall()
+        if not rows:
+            return [f"(no indexed symbols in {path})"]
+        real_path = conn.execute("SELECT path FROM code.symbols WHERE repo=%s AND key=%s", (self.slug, rows[0][0])).fetchone()[0]
+        try:
+            lines = (self.root / real_path).read_text(errors="replace").splitlines()
+        except OSError:
+            lines = []
+        depth = {}
+        out = [f"outline of {real_path} ({len(lines)} lines, {len(rows)} symbols):"]
+        for key, kind, q, s_, e_, parent in rows:
+            depth[key] = depth.get(parent, -1) + 1 if parent in depth else 0
+            sig = source_signature(lines, s_, e_) or q
+            out.append(f"{'  ' * depth[key]}{s_:>5}-{e_:<5} {sig}")
+        return out
+
+    def _subclasses(self, conn, query: str) -> list[str]:
+        out: list[str] = []
+        for ident in identifiers(query)[:1]:
+            rows = self.find_symbols(conn, ident, limit=1)
+            if not rows:
+                return [f"(no symbol matches {ident!r})"]
+            base = rows[0]
+            subs = conn.execute(
+                """WITH RECURSIVE sub(node, d) AS (
+                     SELECT %(k)s::text, 0
+                     UNION SELECT e.src, sub.d + 1 FROM code.edges e JOIN sub ON e.dst = sub.node
+                     WHERE e.repo=%(r)s AND e.kind='implements' AND sub.d < 6)
+                   SELECT s.qualname, s.path, s.start_line, min(sub.d) FROM sub JOIN code.symbols s
+                     ON s.repo=%(r)s AND s.key=sub.node AND s.valid_to IS NULL
+                   WHERE sub.d > 0 GROUP BY 1,2,3 ORDER BY 4, 2, 3""", {"k": base[0], "r": self.slug}).fetchall()
+            out.append(f"{base[1]} {base[2]}  {base[3]}:{base[4]}-{base[5]}: {len(subs)} subclasses/implementations")
+            out += [f"  {'  ' * (d - 1)}{q}  {p}:{ln}" for q, p, ln, d in subs]
         return out
 
     def _trace(self, conn, query: str, k: int) -> list[str]:
