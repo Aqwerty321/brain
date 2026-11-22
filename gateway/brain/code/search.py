@@ -23,6 +23,7 @@ from graphkv_core.traces import stack_trace_targets
 from ..db import connect
 from .arms import arm_weights, get_arm
 from .bm25 import BM25Index
+from .gate import sparse_gate
 from .embed import dense_search, query_vector
 from .ppr import neighbourhood, personalized_pagerank
 from .indexer import bm25_path, sha256_text
@@ -93,6 +94,32 @@ def source_signature(lines: list[str], start: int, end: int) -> str | None:
             break
     sig = re.sub(r"\s+", " ", " ".join(parts)).replace("( ", "(").replace(" )", ")").replace(",)", ")")
     return sig[:300]
+
+
+def rerank_weight() -> float:
+    import os
+    return float(os.getenv("BRAIN_CODE_RERANK", "0.7"))
+
+
+def gate_params() -> tuple[float, int, int]:
+    import os
+    p, lo, hi = (os.getenv("BRAIN_CODE_GATE", "0.95,15,20")).split(",")
+    return float(p), int(lo), int(hi)
+
+
+def rerank_scores(query: str, docs: list[str]) -> list[float]:
+    import httpx
+    from ..models import cfg
+    c = cfg()
+    instr = "Given a question about a codebase, judge whether this code is where the asked-about behaviour is defined or handled"
+    with httpx.Client(base_url=c["omlx"], timeout=60) as client:
+        r = client.post("/v1/rerank", json={"model": c["reranker"]["model"], "query": query, "return_documents": False,
+                                            "documents": [d[: c["reranker"]["max_chars"]] for d in docs], "instruction": instr})
+        r.raise_for_status()
+        out = [0.0] * len(docs)
+        for item in r.json()["results"]:
+            out[item["index"]] = item["relevance_score"]
+        return out
 
 
 class CodeContext:
@@ -347,7 +374,43 @@ class CodeContext:
             seeds = {h.key: h.score for h in sorted(hits.values(), key=lambda h: -h.score)[:30]}
             pr = personalized_pagerank(neighbourhood(conn, self.slug, list(seeds)), seeds)
             add([kk for kk in pr if not kk.startswith("mem:")][:100], weights["ppr"], "ppr")
-        return sorted(hits.values(), key=lambda h: -h.score)[:k]
+        ranked = sorted(hits.values(), key=lambda h: -h.score)
+        w = rerank_weight()
+        if w > 0 and len(ranked) > 1:
+            ranked = self._rerank(conn, query, ranked[:50], w) + ranked[50:]
+        return ranked[:k]
+
+    def _rerank(self, conn, query: str, pool: list[Hit], w: float) -> list[Hit]:
+        """MDEMG sparse gate -> Qwen3-Reranker on the active set -> blend of min-max-normalised fused
+        score and rerank score (MDEMG blended raw RRF ~0.01 with 0..1 rerank: fixed by normalising).
+        Dropped candidates follow, damped x0.95 (MDEMG rerank.go tail rule)."""
+        active, dropped = sparse_gate([(h.key, h.score) for h in pool], *gate_params())
+        keys = [k for k, _ in active]
+        texts = dict(conn.execute(
+            """SELECT DISTINCT ON (symbol_key) symbol_key, text FROM code.chunks
+               WHERE repo=%s AND valid_to IS NULL AND symbol_key = ANY(%s) ORDER BY symbol_key, start_line""",
+            (self.slug, keys)).fetchall())
+        try:
+            rr = rerank_scores(query, [texts.get(k, k) for k in keys])
+        except Exception as e:  # reranker down -> fused order
+            self._rerank_error = str(e)
+            return pool
+        fused = [sc for _, sc in active]
+        lo, hi = min(fused), max(fused)
+        by_key = {h.key: h for h in pool}
+        scored = []
+        for (k, f), r in zip(active, rr):
+            nf = (f - lo) / (hi - lo) if hi > lo else 1.0
+            h = by_key[k]
+            h.score = (1 - w) * nf + w * r
+            h.why.append(f"rerank {r:.2f}")
+            scored.append(h)
+        scored.sort(key=lambda h: -h.score)
+        floor = min((h.score for h in scored), default=0.0)
+        tail = [by_key[k] for k, _ in dropped]
+        for i, h in enumerate(tail):
+            h.score = floor * 0.95 - i * 1e-6
+        return scored + tail
 
     def _format_hits(self, conn, ranked: list[Hit]) -> list[str]:
         out: list[str] = []
