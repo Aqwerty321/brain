@@ -4,6 +4,8 @@ set -euo pipefail
 set -a
 . "$HOME/brain/config/hindsight.env"
 . "$HOME/brain/config/secrets.env"
+# optional runtime override (used by the LLM bake-off; absent in normal operation)
+[ -f "$HOME/brain/config/hindsight.override.env" ] && . "$HOME/brain/config/hindsight.override.env"
 set +a
 # Qwen3-Embedding query instruction (needs a literal newline, so set here, not in the env file)
 export HINDSIGHT_API_EMBEDDINGS_QUERY_PREFIX=$'Instruct: Given a question about past work, retrieve the memories (facts, decisions, preferences, observations) that answer it\nQuery: '

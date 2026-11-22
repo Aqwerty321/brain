@@ -12,3 +12,4 @@ omlx-base/
 bin/
 models-ref/
 config/secrets.env
+config/hindsight.override.env
