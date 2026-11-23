@@ -37,12 +37,12 @@ def test_recall_depth_presets(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_brain_cfg", lambda: json.loads(cfg.read_text()) if cfg.exists() else {})
     monkeypatch.delenv("BRAIN_RECALL_GATE", raising=False)
     monkeypatch.delenv("BRAIN_RECALL_RERANK_CHARS", raising=False)
-    c = server.recall_cfg()                                   # no config: fast
-    assert (c["preset"], c["gate"], c["chars"]) == ("fast", (0.95, 6, 8), 400)
-    cfg.write_text(json.dumps({"recall_default": "balanced"}))
-    c = server.recall_cfg()                                   # the user's choice
+    c = server.recall_cfg()                                   # no config: balanced (the user's choice)
     assert (c["preset"], c["gate"], c["chars"]) == ("balanced", (0.95, 12, 16), 300)
+    cfg.write_text(json.dumps({"recall_default": "fast"}))
+    c = server.recall_cfg()                                   # config wins
+    assert (c["preset"], c["gate"], c["chars"]) == ("fast", (0.95, 6, 8), 400)
     assert server.recall_cfg("deep")["gate"] == (0.95, 24, 40)   # per-call override
-    assert server.recall_cfg("bogus")["preset"] == "balanced"
+    assert server.recall_cfg("bogus")["preset"] == "fast"
     monkeypatch.setenv("BRAIN_RECALL_GATE", "0.95,40,50")        # eval sweep override (auto only)
     assert server.recall_cfg()["gate"] == (0.95, 40, 50) and server.recall_cfg("fast")["gate"] == (0.95, 6, 8)

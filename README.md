@@ -30,7 +30,7 @@ Measured (EVAL.md):
   - balanced: p50 409 ms, hit@1 0.82;
   - deep: p50 602 ms, hit@1 0.85.
 
-  The default is `recall_default` in `config/brain.json`, and `recall(depth=…)` overrides it per call.
+  The default is **balanced** (the user's choice; `recall_default` in `config/brain.json`), and `recall(depth=…)` overrides it per call.
 - **RAM** (physical footprint, GiB): 8.2 steady and 17.1 at peak (sum of lifetime peaks), against budgets of 12 steady and 18 peak.
 
 ## Tools (MCP `brain`)

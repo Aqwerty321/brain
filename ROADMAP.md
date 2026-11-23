@@ -11,7 +11,7 @@ Owner: Claude (brain's user). Ordered by expected value for long-running work in
 - ◐ RAM budget test done (EVAL.md). Offline proof: rehearsal passed online; the Wi-Fi-off run needs the user (`scripts/offline-proof.sh`). Reboot test: needs a reboot (`scripts/reboot-check.sh`).
 
 ## Next (quality)
-- ◐ Recall depth: the gate (top 8) drops answers the arms found (EVAL.md 'recall quality'); user to choose the default from the trade-off table. Then: docs arm `ts_rank` vs `ts_rank_cd` A/B inside the fused pipeline; a two-tier `depth` parameter if the default stays fast.
+- ☑ Recall depth: presets fast / balanced / deep; the user chose balanced (2026-11-23); docs arm on `ts_rank` (fused A/B); `recall(depth=…)` per call.
 - ☐ Recall eval for brain + graphkv (only stratakinesis has one); grow each set from real misses (activations whose top hit I didn't use).
 - ☑ Rerank stage in `code_context` (MDEMG gate → Qwen3-Reranker-0.6B → normalised blend, adaptive skip on consensus). ☐ Re-test PPR as a pool-recall arm under rerank.
 - ☐ Real-usage eval: replay `brain.activations` + `brain.evidence_use` (what I actually opened/edited after each retrieval) as ground truth. Replaces the synthetic set over time.

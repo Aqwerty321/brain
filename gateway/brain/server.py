@@ -91,15 +91,15 @@ def _short(t: str, n: int) -> str:
 #   fast      gate 8 x 400 chars   p50 315 ms  p95 326   hit@1 0.70  MRR 0.76
 #   balanced  gate 16 x 300        p50 404     p95 459   hit@1 0.82  MRR 0.85
 #   deep      gate 40 x 300        p50 592     p95 614   hit@1 0.82  MRR 0.87   (gate 50: same quality, 828 ms)
-# The default is the user's call (master prompt §3: no preset meets p50 <= 300 ms with a top-50 rerank):
-# config/brain.json "recall_default". recall(depth=...) overrides it per call.
+# No preset meets p50 <= 300 ms with a top-50 rerank, so the default was the user's call (master prompt §3):
+# they chose BALANCED on 2026-11-23 (config/brain.json "recall_default"). recall(depth=...) overrides per call.
 RECALL_PRESETS = {"fast": ("0.95,6,8", 400), "balanced": ("0.95,12,16", 300), "deep": ("0.95,24,40", 300)}
 
 
 def recall_cfg(depth: str = "auto") -> dict:
-    """Recall ranking knobs, read per call. depth: auto (config/brain.json recall_default, else 'fast') or a
+    """Recall ranking knobs, read per call. depth: auto (config/brain.json recall_default, else 'balanced') or a
     preset name. For evals, BRAIN_RECALL_GATE / BRAIN_RECALL_RERANK_CHARS override the auto preset."""
-    name = depth if depth in RECALL_PRESETS else _brain_cfg().get("recall_default", "fast")
+    name = depth if depth in RECALL_PRESETS else _brain_cfg().get("recall_default", "balanced")
     gate_spec, chars = RECALL_PRESETS.get(name, RECALL_PRESETS["fast"])
     if depth not in RECALL_PRESETS:
         gate_spec = os.getenv("BRAIN_RECALL_GATE", gate_spec)

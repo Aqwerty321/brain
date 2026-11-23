@@ -8,5 +8,5 @@
   "/private/*"
  ],
  "verification_gate": true,
- "recall_default": "fast"
+ "recall_default": "balanced"
 }

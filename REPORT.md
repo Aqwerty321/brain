@@ -47,12 +47,12 @@ On a new 27-question eval (stratakinesis rules, docs and ADRs, labelled with ans
 
 | Preset | Reranks | p50 | p95 | Answer first (hit@1) | In top 5 | MRR |
 |---|---|---|---|---|---|---|
-| **fast** (current default) | 8 | 323 ms | 333 ms | 0.70 | 0.85 | 0.76 |
-| **balanced** | 16 | 409 ms | 441 ms | 0.82 | 0.89 | 0.85 |
+| fast | 8 | 323 ms | 333 ms | 0.70 | 0.85 | 0.76 |
+| **balanced: default** (your choice) | 16 | 409 ms | 441 ms | 0.82 | 0.89 | 0.85 |
 | **deep** | 40 | 602 ms | 633 ms | 0.85 | 0.93 | 0.89 |
 | ≈ "top 50" | 50 | 828 ms | 855 ms | 0.82 | 0.93 | 0.87 |
 
-Your target was p50 ≤ 300 ms / p95 ≤ 800 ms *with the top 50 reranked*, and that isn't reachable on this Mac. On stratakinesis's index the three search arms alone take about 190 ms, and each reranked candidate adds about 13 ms. As the master prompt asks, **the default is your choice**: set `"recall_default"` in `config/brain.json` to `fast`, `balanced` or `deep`, or tell me. Whatever the default, I can pass `recall(depth="deep")` before a risky change.
+Your target was p50 ≤ 300 ms / p95 ≤ 800 ms *with the top 50 reranked*, and that isn't reachable on this Mac. On stratakinesis's index the three search arms alone take about 190 ms, and each reranked candidate adds about 13 ms. As the master prompt asks, the default was your choice: **you picked balanced** (2026-11-23), stored as `"recall_default"` in `config/brain.json`. I can still pass `recall(depth="deep")` before a risky change.
 
 **Free fixes (no latency cost):**
 - **Best-matching passage:** the reranker now reads the passage that matches the query, not a section's first 400 characters. Measured like-for-like (same memory state, same run), this alone took hit@1 from 0.52 to 0.63.
@@ -139,7 +139,7 @@ During the peak, macOS memory pressure touched "warn" once (the stack plus your 
 
 ## 7. Needs you
 
-1. **Pick the recall default.** Set `"recall_default"` in `config/brain.json` to `fast`, `balanced` or `deep` (table in section 3), or just tell me. My pick is **balanced**: 11 more points of answer-first for +86 ms, and its p95 is well inside 800 ms.
+1. ~~Pick the recall default.~~ Done: **balanced** (2026-11-23).
 2. **Offline proof.** Turn Wi-Fi off (and unplug Ethernet), then run:
    ```bash
    ~/brain/scripts/offline-proof.sh
