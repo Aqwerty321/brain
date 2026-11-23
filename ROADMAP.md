@@ -21,6 +21,8 @@ Owner: Claude (brain's user). Ordered by expected value for long-running work in
 - ☐ Templates over the code graph (CRE "prevalidated SQL" idea): subclasses of X, symbols in file, changed since <rev>, largest/most-called functions. No free-form SQL.
 - ☐ Layer status + per-hit contribution trace in every answer (partly done: `why`).
 - ☐ Docs eval (~50 q over 3–5 long docs) and LLM node summaries (local model, batched, on demand).
+- ☑ Hook noise (2026-11-23, found in live sessions): the start brief now reaches a session the desktop app restarted under a new id without SessionStart (delivered on its first Edit/Bash); deploy-safety judges a command by what it runs (`brain/shellcmd.py`; `grep deploy`, echo text, heredoc data, temp `rm -rf` no longer fire) and shows rules/decisions only, once an hour per session; failure capture needs a runner's summary line at line start.
+- ☐ Failing runs that exit non-zero: Bash calls that fail don't reach PostToolUse (none of stratakinesis's failing pytest runs landed in `code.failures`), so deploy-safety only sees failures a pipe masked. Subscribe to `PostToolUseFailure` once its payload is verified.
 
 ## Later (capabilities)
 - ☐ Job lease + memory-pressure gate (kern.memorystatus_vm_pressure_level normal) for bootstrap/backfill/nightly; reconciler on gateway start (ai-stack idea).

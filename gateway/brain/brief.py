@@ -23,6 +23,20 @@ FIRST_SENTENCE = re.compile(r"^(.+?[.!?])(?:\s|$)")
 ADR_HEAD = re.compile(r"^(?:ADR[ -]?)?0*(\d+)\s*[—:-]+\s*(.+?)\s*\((?:[^()]*)\)\s*(?:\[STATUS:\s*([^\]]*)\])?", re.I)
 DATE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 MD_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+SESSION_START_RECORD = re.compile(rb'"hookEvent":\s*"SessionStart"')
+
+
+def brief_seen(transcript_path: str | None, repo: str) -> bool:
+    """Does this session's transcript record a SessionStart hook that carried brain's brief for `repo`?
+    (The PreToolUse fallback uses it to skip sessions that got the brief before brain tracked delivery.)"""
+    if not transcript_path:
+        return False
+    mark = f"brain: repo `{repo}`".encode()
+    try:
+        with open(transcript_path, "rb") as f:
+            return any(mark in line and SESSION_START_RECORD.search(line) for line in f)
+    except OSError:
+        return False
 
 
 def _lead(item: str) -> str:

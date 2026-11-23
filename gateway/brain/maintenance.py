@@ -122,9 +122,11 @@ def nightly() -> dict:
             out["auto_promoted"] = conn.execute(
                 "UPDATE brain.memory_docs SET status='approved', decided_at=now(), decided_by='auto-promote' "
                 "WHERE status='provisional' AND created_at < now() - make_interval(days => %s)", (int(days),)).rowcount
-        # per-session browser-pane origin state (taint.taint_step) is only needed while a session is live
-        out["browser_state_pruned"] = conn.execute(
-            "DELETE FROM brain.kv WHERE k LIKE 'browser.%%' AND updated_at < now() - interval '7 days'").rowcount
+        # per-session kv (browser-pane origin state, brief delivery, deploy-safety stamps) only matters while a
+        # session is live
+        out["session_kv_pruned"] = conn.execute(
+            "DELETE FROM brain.kv WHERE (k LIKE 'browser.%%' OR k LIKE 'brief.%%' OR k LIKE 'dsafety.%%') "
+            "AND updated_at < now() - interval '7 days'").rowcount
     out["mirror"] = export_mirror()
     out["backup"] = pg_backup()
     return out

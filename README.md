@@ -52,8 +52,8 @@ Scope: inside a repo registered with `brain add-repo`, a local-scope MCP entry s
 |---|---|
 | SessionStart | Unknown git repo: bootstraps it in the background (index, docs, profile, backfills). Known repo: injects the last working-state snapshot (after compaction/resume: the exact one), index status + repo commands, and an index of the repo's rules (lead of each) and ADR decisions. |
 | PreCompact | Saves a deterministic working-state snapshot from the transcript (requests, plan + statuses, files edited/read, failing commands). Returns compaction instructions that preserve them. |
-| PreToolUse | **Edits:** warns with recorded constraints/decisions that mention the file. **Bash:** destructive or outward-facing commands (force-push, publish, deploy, migrations, `rm -rf`, …) get deploy-safety context, runbook memories and recent failures; `git commit` with secrets in the staged diff is denied; pushes to protected branches ask. **retain:** binds the content hash to the session (taint). |
-| PostToolUse | Records which spans were read/edited (feeds Hebbian learning), test runs, failing test runs (failure memory), and untrusted reads (web, external MCP, remote fetches; the browser pane only off-loopback), which quarantine that session's retains. |
+| PreToolUse | **First Edit/Bash of a session that never got the SessionStart brief** (the desktop app can restart a session under a new id without running SessionStart): delivers the brief once. **Edits:** warns with recorded constraints/decisions that mention the file. **Bash:** commands that would delete, publish, deploy, migrate or rewrite shared history (force-push, publish, deploy, migrations, `rm -rf` outside temp, …) get deploy-safety context: the repo's rules and decisions, deploy-related first, plus failing test runs from the last 12 h (once an hour per session). A command is judged by what it runs (`brain/shellcmd.py`): words in heredoc data, quoted arguments or read-only viewers (`grep deploy`, `echo …`) don't count. `git commit` with secrets in the staged diff is denied; pushes to protected branches ask. **retain:** binds the content hash to the session (taint). |
+| PostToolUse | Records which spans were read/edited (feeds Hebbian learning), test runs, failing test runs (a runner's own summary line, e.g. `pytest | tail` whose exit status the pipe hid), and untrusted reads (web, external MCP, remote fetches; the browser pane only off-loopback), which quarantine that session's retains. |
 | Stop | Verification gate: code edited in a registered repo after the last test run blocks the stop once, asking for the affected tests or an explicit "not run". |
 | SessionEnd | Snapshot plus a queued, redacted conversation condensate, retained as a provisional observation (decisions get extracted by Hindsight). |
 
@@ -71,7 +71,8 @@ brain eval            code eval on the real pipeline (EVAL.md has the history)
 brain backup          Markdown mirror commit + pg_dump (14 dailies)
 brain nightly         reindex, prune decayed Hebbian links, auto-promote provisional > 7 days, mirror, backup (LaunchAgent 03:30)
 brain lock-models     write the model choice to models.json + hindsight.env + oMLX settings; restarts oMLX and Hindsight
-brain rotate-token    new gateway token in secrets.env, the MCP entries (user + per-repo) and hooks; restarts the gateway; proves the old token gets 403
+brain rotate-token    new gateway token in secrets.env, the MCP entries (user + per-repo) and hooks; restarts the gateway; proves the old token gets 403.
+                      Hooks switch at once; sessions already running lose brain's tools until they restart or resume (it lists them)
 scripts/offline-proof.sh   with Wi-Fi OFF: restart everything offline, exercise every layer, fail on any non-loopback socket
 scripts/reboot-check.sh    after a reboot: every service came back by itself, doctor, live recall
 ```

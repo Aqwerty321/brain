@@ -229,8 +229,21 @@ def cmd_rotate_token(_a) -> int:
     ok = st_old == 403 and st_new == 200
     print(f"gateway restarted: old token -> HTTP {st_old} (want 403), new token -> HTTP {st_new} (want 200): "
           + ("OK" if ok else "CHECK FAILED"))
-    print("Running Claude Code sessions keep the old token until they restart or resume (their hooks fail open).")
+    live = _running_claude_cwds()
+    print("Hooks use the new token at once (Claude Code re-reads them). Sessions that were already running lose brain's "
+          "tools until they restart or resume: their MCP connection retries with the old token, then stops. "
+          + (f"Running now ({len(live)}): " + ", ".join(live) if live else "None are running now."))
     return 0 if ok and rc == 0 else 1
+
+
+def _running_claude_cwds() -> list[str]:
+    """Working folders of running Claude Code processes (CLI and desktop-app sessions)."""
+    pids = subprocess.run(["pgrep", "-x", "claude"], capture_output=True, text=True).stdout.split()
+    cwds: set[str] = set()
+    for pid in pids:
+        out = subprocess.run(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
+        cwds |= {line[1:] for line in out.splitlines() if line.startswith("n")}
+    return sorted(cwds)
 
 
 def brain_hooks() -> dict:

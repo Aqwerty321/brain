@@ -489,8 +489,68 @@ async def ensure_repo(cwd: str | None) -> tuple[str | None, str | None]:
     return slug, None
 
 
+BRIEF_INTRO = ("brain: this session started without brain's start-of-session brief (the app restarted it without "
+               "running the start hook), so here it is once, on its first tool call.\n\n")
+
+
+async def _repo_brief(conn, repo: str | None) -> list[str]:
+    """The standing part of the session-start brief: repo line + commands, the rules/ADR index, open proposals."""
+    parts: list[str] = []
+    if repo:
+        cur = await conn.execute("SELECT indexed_at, head_commit, settings->'profile'->'commands' FROM code.repos WHERE slug=%s", (repo,))
+        r = await cur.fetchone()
+        if r:
+            cmds = r[2] or {}
+            parts.append(f"brain: repo `{repo}` (pass repo='{repo}' to brain tools) indexed {str(r[0])[:16]} @ {str(r[1] or '')[:8]}. "
+                         "Use code_context for navigation."
+                         + ("\nrepo commands: " + "; ".join(f"{k}: `{v}`" for k, v in cmds.items()) if cmds else ""))
+    cur = await conn.execute(
+        "SELECT kind, source, content FROM brain.memory_docs WHERE status IN ('approved','provisional') "
+        "AND kind IN ('constraint','decision') AND (repo=%s OR bank='global') ORDER BY created_at DESC LIMIT 80", (repo,))
+    rules = await cur.fetchall()
+    if rules:
+        from .brief import render
+        parts.append(render(rules))
+    cur = await conn.execute("SELECT count(*) FROM brain.proposals WHERE status='open'")
+    n = (await cur.fetchone())[0]
+    if n:
+        parts.append(f"brain: {n} open proposal(s); call review() when convenient.")
+    return parts
+
+
+async def _kv_stamp(conn, key: str, value: dict | None = None) -> None:
+    await conn.execute("INSERT INTO brain.kv (k, v) VALUES (%s, %s::jsonb) ON CONFLICT (k) DO UPDATE "
+                       "SET v=EXCLUDED.v, updated_at=now()", (key, json.dumps(value or {})))
+
+
+async def _once_per(conn, key: str, interval: str) -> bool:
+    """True (and stamp `key`) unless `key` was stamped within `interval`."""
+    cur = await conn.execute("SELECT updated_at > now() - %s::interval FROM brain.kv WHERE k=%s", (interval, key))
+    row = await cur.fetchone()
+    if row and row[0]:
+        return False
+    await _kv_stamp(conn, key)
+    return True
+
+
+async def _missed_brief(conn, sid: str, repo: str, transcript_path: str | None) -> str:
+    """The standing brief for a session that never got one, else "". Delivery is stamped in kv `brief.<session>`
+    by SessionStart (or by the caller once it returns this); a session whose transcript already records the brief
+    (it started before delivery was tracked) is stamped and skipped. Seen 2026-11-23: the desktop app restarted a
+    session under a new id with its history copied in, and no SessionStart hook ran."""
+    cur = await conn.execute("SELECT 1 FROM brain.kv WHERE k=%s", (f"brief.{sid}",))
+    if await cur.fetchone():
+        return ""
+    from .brief import brief_seen
+    if await asyncio.to_thread(brief_seen, transcript_path, repo):
+        await _kv_stamp(conn, f"brief.{sid}", {"via": "transcript"})
+        return ""
+    return "\n\n".join(await _repo_brief(conn, repo))
+
+
 async def hook_session_start(data: dict) -> Response:
-    cwd = data.get("cwd")
+    t0 = time.perf_counter()
+    cwd, sid = data.get("cwd"), data.get("session_id")
     source = data.get("source") or "startup"
     parts: list[str] = []
     try:
@@ -514,26 +574,13 @@ async def hook_session_start(data: dict) -> Response:
             row = await cur.fetchone()
             if row:
                 parts.append(f"(from the previous session in this repo, {str(row[1])[:16]})\n" + row[0][:2500])
-        if repo:
-            cur = await conn.execute("SELECT indexed_at, head_commit, settings->'profile'->'commands' FROM code.repos WHERE slug=%s", (repo,))
-            r = await cur.fetchone()
-            if r:
-                cmds = r[2] or {}
-                parts.append(f"brain: repo `{repo}` (pass repo='{repo}' to brain tools) indexed {str(r[0])[:16]} @ {str(r[1] or '')[:8]}. "
-                             "Use code_context for navigation."
-                             + ("\nrepo commands: " + "; ".join(f"{k}: `{v}`" for k, v in cmds.items()) if cmds else ""))
-        cur = await conn.execute(
-            "SELECT kind, source, content FROM brain.memory_docs WHERE status IN ('approved','provisional') "
-            "AND kind IN ('constraint','decision') AND (repo=%s OR bank='global') ORDER BY created_at DESC LIMIT 80", (repo,))
-        rules = await cur.fetchall()
-        if rules:
-            from .brief import render
-            parts.append(render(rules))
-        cur = await conn.execute("SELECT count(*) FROM brain.proposals WHERE status='open'")
-        n = (await cur.fetchone())[0]
-        if n:
-            parts.append(f"brain: {n} open proposal(s); call review() when convenient.")
-    return _ctx_out("SessionStart", "\n\n".join(parts))
+        parts += await _repo_brief(conn, repo)
+        if sid and repo:
+            await _kv_stamp(conn, f"brief.{sid}", {"via": f"session-start:{source}"})
+    out = "\n\n".join(parts)
+    log.info("session-start %s source=%s repo=%s: %d chars in %.0f ms", (sid or "?")[:8], source, repo, len(out),
+             (time.perf_counter() - t0) * 1000)
+    return _ctx_out("SessionStart", out)
 
 
 async def hook_pre_compact(data: dict) -> Response:
@@ -558,18 +605,26 @@ EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
 TEST_CMD = re.compile(r"\b(pytest|py\.test|unittest|tox|nox|npm (run )?test|pnpm (run )?test|yarn test|vitest|jest|cargo test|go test|"
                       r"make (test|check)|ctest|mvn test|gradle test|rspec|phpunit|swift test|bazel test|mix test)\b")
 CODE_FILE = re.compile(r"\.(py|pyi|ts|tsx|js|jsx|go|rs|c|cc|cpp|h|hpp|java|kt|rb|swift|cs|scala|sql|sh)$")
-RISKY = re.compile(
-    r"\bgit\s+push\b.*(--force|-f\b|--mirror)|\bgit\s+push\b.*\b(main|master|release)\b|\brm\s+-[a-z]*r[a-z]*f|\brm\s+-[a-z]*f[a-z]*r|"
-    r"\b(npm|pnpm|yarn)\s+publish\b|\btwine\s+upload\b|\bcargo\s+publish\b|\bgh\s+release\s+create\b|"
-    r"\b(terraform|tofu)\s+(apply|destroy)\b|\bkubectl\s+(apply|delete|rollout)\b|\bhelm\s+(upgrade|install|uninstall)\b|"
-    r"\b(alembic|prisma|flyway|liquibase)\b.*\b(upgrade|downgrade|migrate|deploy)\b|\bDROP\s+(TABLE|DATABASE|SCHEMA)\b|"
-    r"\bdeploy\b|\bgit\s+reset\s+--hard\b|\bgit\s+clean\s+-[a-z]*f", re.I)
+# a rule or decision whose TITLE (first 80 chars of its first line) is about shipping; matching the whole body pulled in long ADRs that
+# merely mention "push" somewhere
+DEPLOY_TOPIC = r"(deploy|release|publish|runbook|push|production|rollback|migrat|branch|commit|check|secret|security)"
+
+
+def _safety_note(kind: str, source: str | None, content: str) -> str:
+    if (source or "").startswith("backfill:rules:"):
+        from .brief import rules_line
+        line = rules_line(content)[1]
+        return "  [rule] " + (line if len(line) <= 400 else line[:400].rsplit(" · ", 1)[0] + " · …")
+    flat = " ".join(content.split())
+    return f"  [{kind}] " + (flat if len(flat) <= 260 else flat[:260].rsplit(" ", 1)[0] + "…")
 
 
 async def hook_pre_tool(data: dict) -> Response:
-    """Warn-only guardrail: constraints touching the file being edited; deploy/destructive context for Bash."""
+    """Warn-only guardrail: constraints touching the file being edited; deploy/destructive context for Bash; and,
+    once, the session-start brief for a session that never got it (an app restart that skipped SessionStart)."""
+    from .shellcmd import risky_command
     tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
-    cwd = data.get("cwd")
+    cwd, sid = data.get("cwd"), data.get("session_id")
     if tool.endswith("__retain") and tool.startswith("mcp__brain") and inp.get("content") and data.get("session_id"):
         from .taint import content_sha
         async with await aconnect() as conn:
@@ -580,6 +635,7 @@ async def hook_pre_tool(data: dict) -> Response:
     repo = await repo_for_path(cwd)
     notes: list[str] = []
     async with await aconnect() as conn:
+        brief = await _missed_brief(conn, sid, repo, data.get("transcript_path")) if sid and repo else ""
         if tool in EDIT_TOOLS and inp.get("file_path"):
             fp = inp["file_path"]
             base = Path(fp).name
@@ -607,19 +663,28 @@ async def hook_pre_tool(data: dict) -> Response:
                 r"(--force|-f\b|--mirror|\b(main|master|release|production|prod)\b)", inp.get("command", "")):
             return JSONResponse({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
                 "permissionDecisionReason": "brain rulebook: force-push or push to a protected branch. Confirm this is intended."}})
-        elif tool == "Bash" and RISKY.search(inp.get("command", "")):
-            cur = await conn.execute(
-                "SELECT kind, left(content, 260) FROM brain.memory_docs WHERE status IN ('approved','provisional') AND (repo=%s OR bank='global') "
-                "AND (content ILIKE '%%deploy%%' OR content ILIKE '%%release%%' OR content ILIKE '%%publish%%' OR content ILIKE '%%runbook%%' "
-                "OR content ILIKE '%%never%%' OR kind='constraint') ORDER BY created_at DESC LIMIT 5", (repo,))
-            rows = await cur.fetchall()
-            cur = await conn.execute(
-                "SELECT command, excerpt, last_seen FROM code.failures WHERE repo=%s ORDER BY last_seen DESC LIMIT 3", (repo,))
-            fails = await cur.fetchall()
+        elif tool == "Bash" and risky_command(inp.get("command", "")):
             notes.append("brain deploy-safety: this command is destructive or outward-facing. Confirm the user asked for "
                          "exactly this, check the working tree and tests first.")
-            notes += [f"  [{k}] {c}" for k, c in rows]
-            notes += [f"  recent failure ({str(ts)[:16]}): {cmd[:120]} → {(ex or '')[:160]}" for cmd, ex, ts in fails]
+            # the repo's rules (shipping-related first) and any decision titled about shipping; never session
+            # summaries or facts. Once an hour per session, so a run of risky commands doesn't repeat the block.
+            if not sid or await _once_per(conn, f"dsafety.{sid}", "1 hour"):
+                cur = await conn.execute(
+                    "SELECT kind, source, content FROM brain.memory_docs WHERE status IN ('approved','provisional') "
+                    "AND (repo=%s OR bank='global') AND (kind='constraint' OR (kind='decision' AND left(split_part(content, E'\\n', 1), 80) ~* %s)) "
+                    "ORDER BY (left(split_part(content, E'\\n', 1), 80) ~* %s) DESC, (kind='constraint') DESC, created_at DESC LIMIT 4",
+                    (repo, DEPLOY_TOPIC, DEPLOY_TOPIC))
+                notes += [_safety_note(k, s, c) for k, s, c in await cur.fetchall()]
+                cur = await conn.execute(
+                    "SELECT command, excerpt, last_seen FROM code.failures WHERE repo=%s AND last_seen > now() - interval '12 hours' "
+                    "ORDER BY last_seen DESC LIMIT 10", (repo,))
+                fails = [f for f in await cur.fetchall() if TEST_CMD.search(f[0] or "")][:3]
+                notes += [f"  failing test run ({str(ts)[:16]}): {' '.join(cmd.split())[:120]} → {' '.join((ex or '').split())[:160]}"
+                          for cmd, ex, ts in fails]
+        if brief:
+            await _kv_stamp(conn, f"brief.{sid}", {"via": "pre-tool"})
+            log.info("brief: session %s had no start-of-session brief; delivered on its first %s call", sid[:8], tool)
+            notes.insert(0, BRIEF_INTRO + brief + "\n")
     return _ctx_out("PreToolUse", "\n".join(notes))
 
 
@@ -664,9 +729,11 @@ async def hook_post_tool(data: dict) -> Response:
                     "INSERT INTO brain.evidence_use (session_id, item_id, action, path) VALUES (%s,%s,'test',%s)",
                     (data.get("session_id"), repo, inp.get("command", "")[:300]))
             if tool == "Bash" and repo and isinstance(resp, dict):
-                out = f"{resp.get('stdout', '')}\n{resp.get('stderr', '')}"
-                if re.search(r"\b\d+ failed\b|^FAILED |Traceback \(most recent call last\)", out, re.M):
-                    tail = "\n".join(l for l in out.splitlines() if re.search(r"failed|FAILED|Error|^E ", l))[-600:]
+                from .shellcmd import failure_excerpt
+                # PostToolUse only sees commands that exited 0, so this catches failing test runs whose status a
+                # pipe hid (`pytest | tail`), judged from the runner's own summary lines
+                tail = failure_excerpt(inp.get("command", ""), f"{resp.get('stdout', '')}\n{resp.get('stderr', '')}")
+                if tail:
                     sig = re.sub(r"\d+", "N", tail)[-300:]
                     await conn.execute(
                         """INSERT INTO code.failures (repo, signature, command, excerpt) VALUES (%s, md5(%s), %s, %s)
@@ -800,7 +867,9 @@ def main() -> None:
     import uvicorn
     from mcp.server.transport_security import TransportSecuritySettings
     from .db import secrets
-    logging.basicConfig(level=os.getenv("BRAIN_LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    # force: the MCP server installs a bare "%(message)s" handler first, which left gateway.err.log without timestamps
+    logging.basicConfig(level=os.getenv("BRAIN_LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(name)s %(message)s",
+                        force=True)
     port = int(os.getenv("BRAIN_PORT", "7777"))
     app = mcp.streamable_http_app(host="127.0.0.1", transport_security=TransportSecuritySettings(
         enable_dns_rebinding_protection=True, allowed_hosts=[f"127.0.0.1:{port}", f"localhost:{port}"], allowed_origins=[]))
