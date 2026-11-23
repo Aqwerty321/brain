@@ -174,6 +174,65 @@ def cmd_mcp_install(_a) -> int:
     return r.returncode
 
 
+def cmd_rotate_token(_a) -> int:
+    """Rotate the gateway token everywhere it lives, then prove the old one is dead. Never prints a token
+    (fingerprints only). Order: read the local-scope MCP entries to re-register, write secrets.env, re-register
+    the user + local-scope MCP entries (keeping each X-Brain-Repo), reinstall hooks, restart the gateway, verify."""
+    import hashlib
+    import os
+    import re as _re
+    import secrets as _secrets
+    import time
+    import types
+    import httpx
+    from .db import secrets as _sec
+    fp = lambda t: hashlib.sha256(t.encode()).hexdigest()[:8]  # noqa: E731
+    home = Path.home()
+    sec = home / "brain/config/secrets.env"
+    old, new = _token(), _secrets.token_hex(24)
+    cj = json.loads((home / ".claude.json").read_text())
+    local = [(path, ((pr.get("mcpServers") or {}).get("brain") or {}).get("headers", {}).get("X-Brain-Repo"))
+             for path, pr in (cj.get("projects") or {}).items() if (pr.get("mcpServers") or {}).get("brain")]
+    text = sec.read_text()
+    if not _re.search(r"(?m)^BRAIN_TOKEN=", text):
+        print("secrets.env has no BRAIN_TOKEN line; nothing rotated")
+        return 2
+    sec.write_text(_re.sub(r"(?m)^BRAIN_TOKEN=.*$", f"BRAIN_TOKEN={new}", text))
+    os.chmod(sec, 0o600)
+    _sec.cache_clear()
+    print(f"secrets.env: token {fp(old)} -> {fp(new)}")
+    rc = cmd_mcp_install(None)
+    for path, slug in local:
+        root = Path(path)
+        if not root.is_dir():
+            print(f"skipped local-scope entry for missing folder {path}")
+            continue
+        _claude("mcp", "remove", "-s", "local", "brain", cwd=root)
+        hdr = (["-H", f"X-Brain-Repo: {slug}"] if slug else []) + ["-H", f"Authorization: Bearer {_token()}"]
+        r = _claude("mcp", "add", "-s", "local", "-t", "http", "brain", GATEWAY_URL, *hdr, cwd=root)
+        rc |= r.returncode
+        print(f"local-scope MCP 'brain' for {path} (repo={slug}): " + ("re-registered" if r.returncode == 0 else f"FAILED {r.stderr.strip()}"))
+    rc |= cmd_hooks_install(types.SimpleNamespace(dry_run=False))
+    subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.brain.gateway"], capture_output=True)
+    for _ in range(60):
+        try:
+            if httpx.get(f"{GATEWAY_URL.rsplit('/mcp', 1)[0]}/health", timeout=2).status_code == 200:
+                break
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.5)
+    probe = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18",
+             "capabilities": {}, "clientInfo": {"name": "rotate-token-check", "version": "0"}}}
+    hdrs = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
+    st_old = httpx.post(GATEWAY_URL, json=probe, headers=hdrs | {"Authorization": f"Bearer {old}"}, timeout=10).status_code
+    st_new = httpx.post(GATEWAY_URL, json=probe, headers=hdrs | {"Authorization": f"Bearer {new}"}, timeout=10).status_code
+    ok = st_old == 403 and st_new == 200
+    print(f"gateway restarted: old token -> HTTP {st_old} (want 403), new token -> HTTP {st_new} (want 200): "
+          + ("OK" if ok else "CHECK FAILED"))
+    print("Running Claude Code sessions keep the old token until they restart or resume (their hooks fail open).")
+    return 0 if ok and rc == 0 else 1
+
+
 def brain_hooks() -> dict:
     """Command hooks (curl -> gateway); always exit 0 (fail open), short timeouts."""
     def h(event: str, timeout: int) -> dict:
@@ -396,6 +455,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--turboquant", action="store_true", help="TurboQuant 4-bit KV cache for the LLMs")
     sub.add_parser("mcp-install")
     s = sub.add_parser("hooks-install"); s.add_argument("--dry-run", action="store_true")
+    sub.add_parser("rotate-token", help="new gateway token in secrets.env, MCP entries, hooks; restart; verify")
     sub.add_parser("backup", help="export the Markdown mirror (git) + pg_dump (14 dailies)")
     sub.add_parser("nightly", help="reindex, prune, auto-promote, mirror, backup")
     s = sub.add_parser("eval", help="run evals: code (real code_context pipeline on the code set)")
@@ -445,7 +505,8 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(nightly(), indent=1, default=str))
         return 0
     handlers = {"lock-models": cmd_lock_models, "install": cmd_install, "uninstall": cmd_uninstall, "status": cmd_status, "add-repo": cmd_add_repo, "remove-repo": cmd_remove_repo, "reindex": cmd_reindex,
-                "review": cmd_review, "mcp-install": cmd_mcp_install, "hooks-install": cmd_hooks_install}
+                "review": cmd_review, "mcp-install": cmd_mcp_install, "hooks-install": cmd_hooks_install,
+                "rotate-token": cmd_rotate_token}
     if a.cmd in handlers:
         return handlers[a.cmd](a)
     print(f"brain {a.cmd}: not implemented yet", file=sys.stderr)
