@@ -237,8 +237,9 @@ def cmd_rotate_token(_a) -> int:
 
 
 def _running_claude_cwds() -> list[str]:
-    """Working folders of running Claude Code processes (CLI and desktop-app sessions)."""
-    pids = subprocess.run(["pgrep", "-x", "claude"], capture_output=True, text=True).stdout.split()
+    """Working folders of running Claude Code processes (CLI and desktop-app sessions). -a: macOS pgrep otherwise
+    skips its own ancestors, i.e. the session that ran `brain rotate-token`, which loses its tools too."""
+    pids = subprocess.run(["pgrep", "-a", "-x", "claude"], capture_output=True, text=True).stdout.split()
     cwds: set[str] = set()
     for pid in pids:
         out = subprocess.run(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
