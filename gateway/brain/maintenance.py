@@ -114,11 +114,20 @@ def nightly() -> dict:
             out["reindexed"].append({slug: rep.files_changed})
         except Exception as e:
             out.setdefault("errors", []).append(f"{slug}: {e}")
+    # re-check session-derived memories against their transcripts before any of them can auto-promote: a read
+    # the live hooks missed must quarantine the memory, not let it become approved unseen
+    recheck_ok = True
+    try:
+        from .bootstrap import retaint
+        out["requarantined"] = [r["document_id"] for r in retaint(tighten_only=True) if r["result"].startswith("quarantined")]
+    except Exception as e:
+        recheck_ok = False
+        out.setdefault("errors", []).append(f"taint re-check failed ({e}): auto-promotion skipped")
     with connect() as conn:
         for (slug,) in conn.execute("SELECT slug FROM code.repos").fetchall():
             out["pruned"] += prune(conn, slug)
         days = cfg.get("auto_promote_days", 7)
-        if days is not None:
+        if days is not None and recheck_ok:
             out["auto_promoted"] = conn.execute(
                 "UPDATE brain.memory_docs SET status='approved', decided_at=now(), decided_by='auto-promote' "
                 "WHERE status='provisional' AND created_at < now() - make_interval(days => %s)", (int(days),)).rowcount

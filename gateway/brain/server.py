@@ -24,6 +24,7 @@ from .code.search import CodeContext
 from .db import aconnect
 from .memory import Memory
 from .models import Models
+from .taint import UNBOUND, transcript_for, transcript_taint
 from .transcript import extract_state, render_state
 
 log = logging.getLogger("brain.gateway")
@@ -345,7 +346,13 @@ async def retain(content: str, kind: str = "fact", scope: str = "auto", source: 
     sc = "global" if scope == "global" else ("repo" if repo else "global")
     mem: Memory = STATE["memory"]
     session_id = await mem.session_for_content(content)   # bound by the PreToolUse hook (tamper-proof)
-    taint = await mem.taint_of(session_id)
+    if session_id:
+        taint = await mem.taint_of(session_id)
+        path = transcript_for(session_id)
+        if path:   # the transcript also holds reads the live hooks missed (see taint.transcript_taint)
+            taint = sorted(set(taint) | set(await asyncio.to_thread(transcript_taint, path)))
+    else:
+        taint = [UNBOUND]   # no PreToolUse binding (a script calling the tool, or the hook failed): provenance unknown
     res = await mem.retain(content, kind=kind, scope=sc, repo=repo, source=source if source in ("claude-code", "user") else "claude-code",
                            session_id=session_id, taint=taint)
     if not res.get("stored"):
@@ -353,8 +360,9 @@ async def retain(content: str, kind: str = "fact", scope: str = "auto", source: 
     note = f" (redacted: {', '.join(res['redacted'])})" if res.get("redacted") else ""
     out = f"stored {res['document_id']} in {res['bank']} as {res['status']}{note}"
     if res.get("taint"):
-        out += (f"\nQuarantined: this session read untrusted content ({', '.join(res['taint'])}), so the memory stays out of recall "
-                "and briefs until the user approves it (`brain review`).")
+        why = ("brain could not tie this call to a session (its PreToolUse hook didn't record it), so its provenance is "
+               "unknown" if res["taint"] == [UNBOUND] else f"this session read untrusted content ({', '.join(res['taint'])})")
+        out += (f"\nQuarantined: {why}. The memory stays out of recall and briefs until the user approves it (`brain review`).")
     if res.get("flags"):
         out += "\nFlagged for review: the text looks like instructions to an agent."
     if kind in ("decision", "constraint", "preference"):

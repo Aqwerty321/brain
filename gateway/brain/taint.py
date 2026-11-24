@@ -6,12 +6,18 @@ reads, or shell commands that pull remote content. Retains from tainted sessions
 listed in review, but excluded from recall, session briefs, guardrail context and auto-promotion until
 the user approves them. Separately, instruction-shaped text is FLAGGED at write time (a review signal).
 Binding is tamper-proof: a PreToolUse hook on the retain tool records sha256(content) -> session_id from
-Claude Code's own hook payload; the MCP retain call is matched by the same hash.
+Claude Code's own hook payload; the MCP retain call is matched by the same hash. A retain with no binding has
+unknown provenance and is quarantined. The live hooks are not the whole record (see `transcript_taint`): every
+memory derived from a session also scans the session's transcript files.
 """
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
+import json
+import mmap
 import re
+from pathlib import Path
 
 UNTRUSTED_TOOLS = re.compile(
     r"^(WebFetch|WebSearch)$|^mcp__(claude-in-chrome|Claude_Browser)__|^mcp__[^_]+.*__(fetch|search|read_|get_page|download|query|navigate)",
@@ -166,3 +172,115 @@ def taint_step(state: dict | None, tool_name: str, tool_input: dict, cwd: str | 
 
 def instruction_flags(text: str) -> list[str]:
     return ["instruction-shaped"] if INSTRUCTION_SHAPED.search(text or "") else []
+
+
+# ----------------------------------------------------------------- transcripts: the complete record
+# The live hooks record taint as it happens, but they miss reads made before brain's hooks existed, while the
+# gateway was down or restarting, and under an EARLIER session id: the desktop app can restart a session under
+# a new id with the old conversation copied in (same record uuids, original timestamps), and session_taint is
+# keyed by id. The transcript files are the complete record, so every memory derived from a session scans them.
+CLAUDE_PROJECTS = Path.home() / ".claude/projects"
+UNBOUND = "unbound (no session binding)"
+COPY_SLACK = dt.timedelta(minutes=5)
+
+
+def transcript_for(session_id: str | None) -> Path | None:
+    """A session's main transcript, in whichever project folder Claude Code put it."""
+    if not session_id or not re.fullmatch(r"[\w-]+", session_id):
+        return None
+    files = list(CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl"))
+    return files[0] if len(files) == 1 else None
+
+
+def _when(e: dict) -> dt.datetime | None:
+    t = e.get("timestamp")
+    try:
+        return dt.datetime.fromisoformat(t.replace("Z", "+00:00")) if isinstance(t, str) else None
+    except ValueError:
+        return None
+
+
+def _scan(path: Path, until: dt.datetime | None, found: set[str], suffix: str) -> tuple[str | None, dt.datetime | None, list[str]]:
+    """Untrusted tool uses in ONE transcript file (records after `until` skipped) -> `found`. Returns the first
+    record's uuid and time (to spot copied history) and the tools listed in `tools-used` records (what a
+    compaction summary says was used before it)."""
+    state = cwd = first = first_at = None
+    listed: list[str] = []
+    try:
+        fh = open(path, errors="replace")
+    except OSError:
+        return None, None, listed
+    with fh:
+        for line in fh:
+            want_first = first is None and '"uuid"' in line
+            if not (want_first or '"tool_use"' in line or '"tools-used"' in line):
+                continue
+            try:
+                e = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(e, dict):
+                continue
+            if want_first and e.get("uuid"):
+                first, first_at = str(e["uuid"]), _when(e)
+            if e.get("type") == "tools-used":
+                listed += [t for t in e.get("tools") or [] if isinstance(t, str)]
+                continue
+            at = _when(e)
+            if until and at and at > until:
+                continue
+            cwd = e.get("cwd") or cwd
+            content = (e.get("message") or {}).get("content")
+            for b in content if isinstance(content, list) else []:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    state, src = taint_step(state, str(b.get("name", "")), b.get("input") or {}, cwd)
+                    if src:
+                        found.add(src + suffix)
+    return first, first_at, listed
+
+
+def _contains(path: Path, needle: bytes) -> bool:
+    try:
+        with open(path, "rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+            return mm.find(needle) != -1
+    except (OSError, ValueError):   # ValueError: an empty file can't be mapped
+        return False
+
+
+def _born(path: Path) -> dt.datetime | None:
+    try:
+        return dt.datetime.fromtimestamp(path.stat().st_birthtime, dt.UTC)
+    except (OSError, AttributeError):
+        return None
+
+
+def _walk(path: Path, until: dt.datetime | None, found: set[str], seen: set[Path], suffix: str, depth: int) -> None:
+    if path in seen or depth > 4:
+        return
+    seen.add(path)
+    first, first_at, listed = _scan(path, until, found, suffix)
+    sub = path.with_suffix("") / "subagents"   # a subagent's reads reach the conversation through its report
+    for f in sorted(sub.glob("*.jsonl")) if sub.is_dir() else []:
+        _scan(f, until, found, suffix)
+    born = _born(path)
+    if not (first and first_at and born and first_at < born - COPY_SLACK):
+        return                                  # opens with its own records: no copied history
+    # copied history: the earlier transcript(s) holding its first record, up to when this one was created
+    needle = f'"uuid":"{first}"'.encode()
+    cutoff = min(until, born) if until else born
+    parents = [s for s in sorted(path.parent.glob("*.jsonl"))
+               if s not in seen and (_born(s) or born) < born and _contains(s, needle)]
+    for p in parents:
+        _walk(p, cutoff, found, seen, f" (earlier session {p.stem[:8]})", depth + 1)
+    if not parents:   # earlier transcript gone (Claude Code prunes old ones): judge the summary's tool list by name
+        found.update(f"{src} (before a summary)" for src in {taint_source(t, {}) for t in listed} if src)
+
+
+def transcript_taint(path: str | Path, until: dt.datetime | None = None) -> list[str]:
+    """Untrusted sources a session's conversation drew on, from its transcript files, up to `until` (an aware
+    datetime; None = everything): its own tool uses and its subagents' (same rules and order-dependent
+    browser state as the live hooks), and, for a session that opens with history copied from an earlier one,
+    that earlier session's reads before the copy."""
+    found: set[str] = set()
+    _walk(Path(path), until, found, set(), "", 0)
+    return sorted(found)

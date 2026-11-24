@@ -53,9 +53,9 @@ Scope: inside a repo registered with `brain add-repo`, a local-scope MCP entry s
 | SessionStart | Unknown git repo: bootstraps it in the background (index, docs, profile, backfills). Known repo: injects the last working-state snapshot (after compaction/resume: the exact one), index status + repo commands, and an index of the repo's rules (lead of each) and ADR decisions. |
 | PreCompact | Saves a deterministic working-state snapshot from the transcript (requests, plan + statuses, files edited/read, failing commands). Returns compaction instructions that preserve them. |
 | PreToolUse | **First Edit/Bash of a session that never got the SessionStart brief** (the desktop app can restart a session under a new id without running SessionStart): delivers the brief once. **Edits:** warns with recorded constraints/decisions that mention the file. **Bash:** commands that would delete, publish, deploy, migrate or rewrite shared history (force-push, publish, deploy, migrations, `rm -rf` outside temp, …) get deploy-safety context: the repo's rules and decisions, deploy-related first, plus failing test runs from the last 12 h (once an hour per session). A command is judged by what it runs (`brain/shellcmd.py`): words in heredoc data, quoted arguments or read-only viewers (`grep deploy`, `echo …`) don't count. `git commit` with secrets in the staged diff is denied; pushes to protected branches ask. **retain:** binds the content hash to the session (taint). |
-| PostToolUse | Records which spans were read/edited (feeds Hebbian learning), test runs, failing test runs (a runner's own summary line, e.g. `pytest | tail` whose exit status the pipe hid), and untrusted reads (web, external MCP, remote fetches; the browser pane only off-loopback), which quarantine that session's retains. |
+| PostToolUse | Records which spans were read/edited (feeds Hebbian learning), test runs, failing test runs (a runner's own summary line, e.g. `pytest | tail` whose exit status the pipe hid), and untrusted reads (web, external MCP, remote fetches; the browser pane only off-loopback), which quarantine that session's retains. Every memory derived from a session also scans its transcript (`taint.transcript_taint`: its subagents, and an earlier session whose history a restart copied in), which catches reads the hooks missed; a retain no hook tied to a session is quarantined too. |
 | Stop | Verification gate: code edited in a registered repo after the last test run blocks the stop once, asking for the affected tests or an explicit "not run". |
-| SessionEnd | Snapshot plus a queued, redacted conversation condensate, retained as a provisional observation (decisions get extracted by Hindsight). |
+| SessionEnd | Snapshot plus a queued, redacted conversation condensate, retained as a provisional observation (decisions get extracted by Hindsight); quarantined when the session's transcript shows untrusted reads. |
 
 ## Operate
 
@@ -66,10 +66,11 @@ brain add-repo PATH   index code (SCIP) + docs (+ vectors once models are locked
 brain reindex SLUG    incremental (unchanged files untouched; history kept via valid_to)
 brain bootstrap [PATH] index + profile + backfill a repo (ADR decisions, rule sections, past sessions); --dry-run
 brain review          list provisional/quarantined memories; --approve ID… / --reject ID… (reject = delete);
-                      --retaint re-checks quarantined session memories after a taint-rule fix
+                      --retaint re-checks session memories (provisional and quarantined) against their transcripts
 brain eval            code eval on the real pipeline (EVAL.md has the history)
 brain backup          Markdown mirror commit + pg_dump (14 dailies)
-brain nightly         reindex, prune decayed Hebbian links, auto-promote provisional > 7 days, mirror, backup (LaunchAgent 03:30)
+brain nightly         reindex, prune decayed Hebbian links, re-check session memories' taint (tighten only), then auto-promote
+                      provisional > 7 days, mirror, backup (LaunchAgent 03:30)
 brain lock-models     write the model choice to models.json + hindsight.env + oMLX settings; restarts oMLX and Hindsight
 brain rotate-token    new gateway token in secrets.env, the MCP entries (user + per-repo) and hooks; restarts the gateway; proves the old token gets 403.
                       Hooks switch at once; sessions already running lose brain's tools until they restart or resume (it lists them)

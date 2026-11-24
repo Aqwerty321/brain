@@ -131,6 +131,8 @@ def cmd_review(a) -> int:
         from .bootstrap import retaint
         for r in retaint(dry_run=a.dry_run):
             print(f"{r['document_id']}  {r.get('source') or ''}  {r['result']}")
+        if a.dry_run:
+            print("(dry run: nothing changed)")
         return 0
 
     async def run():
@@ -450,7 +452,9 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("remove-repo"); s.add_argument("slug")
     s = sub.add_parser("reindex"); s.add_argument("slug")
     s = sub.add_parser("review"); s.add_argument("--approve", nargs="*"); s.add_argument("--reject", nargs="*")
-    s.add_argument("--retaint", action="store_true", help="re-check quarantined session memories against the current taint rules")
+    s.add_argument("--retaint", action="store_true",
+                   help="re-check session-derived memories (provisional and quarantined) against the current taint rules and their "
+                        "transcripts: newly found untrusted reads quarantine; quarantined ones now clean go back to provisional")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--approve-all-older-than", type=int)
     s = sub.add_parser("bootstrap", help="index + profile + backfill a repo (default: current directory)")

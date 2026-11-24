@@ -112,23 +112,29 @@ def link_memory_to_code(conn, document_id: str) -> int:
 
 def retain_session(payload: dict, repo: str | None, session_id: str | None) -> bool:
     """Condense the ended session's conversation and retain it as a provisional observation; Hindsight's
-    extractor turns it into facts/decisions. Skips trivial sessions. Raises if Hindsight is unavailable
-    (the event is retried)."""
+    extractor turns it into facts/decisions. Skips trivial sessions. Quarantined when the session read untrusted
+    content: the live taint rows plus a scan of the transcript, which also holds reads the hooks missed (made
+    before brain's hooks existed, while the gateway was down, or under an earlier session id). Raises if
+    Hindsight is unavailable (the event is retried)."""
     import asyncio as _aio
     from .memory import Memory
+    from .taint import transcript_taint
     from .transcript import condense
-    text = condense(payload.get("transcript_path") or "", 7000)
+    path = payload.get("transcript_path") or ""
+    text = condense(path, 7000)
     if len(text) < 400:
         return False
+    scanned = transcript_taint(path)
 
     async def go():
         m = Memory()
         try:
             if not await m.healthy():
                 raise RuntimeError("hindsight unavailable")
+            taint = sorted(set(await m.taint_of(session_id)) | set(scanned))
             return await m.retain("Session summary (conversation only):\n" + text, kind="observation",
                                   scope="repo" if repo else "global", repo=repo, source="hook:session-end",
-                                  session_id=session_id, context="session-end", taint=await m.taint_of(session_id))
+                                  session_id=session_id, context="session-end", taint=taint)
         finally:
             await m.close()
     res = _aio.run(go())

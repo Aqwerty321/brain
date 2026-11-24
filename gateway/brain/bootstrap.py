@@ -23,8 +23,7 @@ from collections import Counter
 from pathlib import Path
 
 from .db import connect
-
-CLAUDE_PROJECTS = Path.home() / ".claude/projects"
+from .taint import CLAUDE_PROJECTS, UNBOUND, transcript_for, transcript_taint
 # CLAUDE.md is deliberately excluded: Claude Code already loads it into every session (duplicating it as
 # memory adds tokens, not knowledge, and project CLAUDE.md files often hold generic agent prompts rather
 # than repo invariants). These files are NOT auto-loaded by Claude Code, so their rules are worth surfacing.
@@ -333,32 +332,6 @@ def transcript_dir(root: Path) -> Path:
     return CLAUDE_PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", str(root))
 
 
-def transcript_taint(path: Path) -> list[str]:
-    """Untrusted sources a past session read (same rules and order-dependent state as the live hooks)."""
-    from .taint import taint_step
-    found: set[str] = set()
-    state, cwd = None, None
-    try:
-        with open(path, errors="replace") as fh:
-            for line in fh:
-                if '"tool_use"' not in line:
-                    continue
-                try:
-                    e = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                cwd = e.get("cwd") or cwd
-                content = (e.get("message") or {}).get("content")
-                for b in content if isinstance(content, list) else []:
-                    if isinstance(b, dict) and b.get("type") == "tool_use":
-                        state, src = taint_step(state, b.get("name", ""), b.get("input") or {}, cwd)
-                        if src:
-                            found.add(src)
-    except OSError:
-        pass
-    return sorted(found)
-
-
 ACTIVE_SECONDS = 15 * 60
 
 
@@ -387,38 +360,73 @@ def past_sessions(root: Path, max_sessions: int = 20) -> list[dict]:
     return out
 
 
-def retaint(dry_run: bool = False) -> list[dict]:
-    """Re-check QUARANTINED past-session memories against the CURRENT taint rules (run after a rule fix).
-    Now clean -> 'provisional' (never 'approved': approval stays the user's call); still tainted -> the taint
-    list is refreshed. Covers backfilled sessions (source backfill:session:<id prefix>) and live session
-    condensates (session_id); the transcript must still exist under ~/.claude/projects."""
+def retaint(dry_run: bool = False, tighten_only: bool = False, doc_ids: list[str] | None = None) -> list[dict]:
+    """Re-check session-derived memories (retains bound to a session, end-of-session captures, backfilled past
+    sessions) against the CURRENT taint rules, their transcripts and the live taint rows. Run it after a rule fix;
+    the nightly job runs it tighten-only before auto-promotion.
+      provisional, untrusted reads found  -> quarantined (taint recorded)
+      quarantined, still tainted          -> the taint list is refreshed
+      quarantined, now clean              -> provisional (never 'approved': approval stays the user's call);
+                                             left alone when tighten_only
+    A retain is judged on what its session had read when it was made (transcript up to created_at); a capture or
+    backfill summarises the whole conversation. Approved memories are never touched, nor are memories whose
+    transcript is gone and that have no live taint rows."""
     out = []
     with connect() as conn:
-        rows = conn.execute("SELECT m.document_id, m.source, m.session_id, m.taint, r.root FROM brain.memory_docs m "
-                            "LEFT JOIN code.repos r ON r.slug = m.repo WHERE m.status='quarantined' "
-                            "AND (m.source LIKE 'backfill:session:%%' OR m.session_id IS NOT NULL)").fetchall()
-        for doc_id, source, session_id, old, root in rows:
+        rows = conn.execute(
+            "SELECT m.document_id, m.status, m.source, m.session_id, m.taint, m.created_at, r.root FROM brain.memory_docs m "
+            "LEFT JOIN code.repos r ON r.slug = m.repo WHERE m.status IN ('provisional','quarantined') "
+            "AND (m.source LIKE 'backfill:session:%%' OR m.session_id IS NOT NULL) "
+            "AND (%s::text[] IS NULL OR m.document_id = ANY(%s::text[])) ORDER BY m.created_at",
+            (doc_ids, doc_ids)).fetchall()
+        for doc_id, status, source, session_id, old, created, root in rows:
+            whole = source.startswith(("backfill:session:", "hook:session-end"))
             if session_id:
-                files = list(CLAUDE_PROJECTS.glob(f"*/{session_id}.jsonl"))
+                f = transcript_for(session_id)
             else:
                 prefix = source.split(":", 2)[2]
                 files = list(transcript_dir(Path(root)).glob(f"{prefix}*.jsonl")) if root else []
-            if len(files) != 1:
-                out.append({"document_id": doc_id, "result": "transcript not found: left quarantined"})
+                f = files[0] if len(files) == 1 else None
+            live = [r[0] for r in conn.execute(
+                "SELECT DISTINCT source FROM brain.session_taint WHERE session_id=%s AND (%s OR ts <= %s)",
+                (session_id, whole, created)).fetchall()] if session_id else []
+            if f is None and not live:
+                out.append({"document_id": doc_id, "source": source, "result": f"transcript not found: left {status}"})
                 continue
-            new = transcript_taint(files[0])
-            if new == sorted(old or []):
+            new = sorted(set(live) | set(transcript_taint(f, None if whole else created) if f else []))
+            old = sorted(old or [])
+            if status == "provisional":
+                if not new:
+                    result = "clean"
+                else:
+                    result = f"quarantined: {', '.join(new)}"
+                    if not dry_run:
+                        conn.execute("UPDATE brain.memory_docs SET status='quarantined', taint=%s, decided_at=now(), "
+                                     "decided_by='retaint' WHERE document_id=%s AND status='provisional'", (new, doc_id))
+            elif new == old:
                 result = "unchanged"
             elif new:
                 result = f"still tainted: {', '.join(new)}"
                 if not dry_run:
                     conn.execute("UPDATE brain.memory_docs SET taint=%s WHERE document_id=%s", (new, doc_id))
+            elif tighten_only:
+                result = "clean under current rules: left quarantined (tighten-only)"
             else:
                 result = "clean under current rules -> provisional"
                 if not dry_run:
                     conn.execute("UPDATE brain.memory_docs SET status='provisional', taint='{}', decided_at=now(), "
                                  "decided_by='retaint' WHERE document_id=%s AND status='quarantined'", (doc_id,))
             out.append({"document_id": doc_id, "source": source, "was": old, "now": new, "result": result})
+        # retains no PreToolUse hook tied to a session (a script calling the tool, or the hook failed): provenance
+        # unknown, quarantined like new ones (server.retain)
+        for doc_id, source in conn.execute(
+                "SELECT document_id, source FROM brain.memory_docs WHERE status='provisional' AND session_id IS NULL "
+                "AND source IN ('claude-code','user') AND (%s::text[] IS NULL OR document_id = ANY(%s::text[])) ORDER BY created_at",
+                (doc_ids, doc_ids)).fetchall():
+            if not dry_run:
+                conn.execute("UPDATE brain.memory_docs SET status='quarantined', taint=%s, decided_at=now(), decided_by='retaint' "
+                             "WHERE document_id=%s AND status='provisional'", ([UNBOUND], doc_id))
+            out.append({"document_id": doc_id, "source": source, "was": [], "now": [UNBOUND], "result": f"quarantined: {UNBOUND}"})
     return out
 
 
