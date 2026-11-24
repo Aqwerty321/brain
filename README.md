@@ -69,7 +69,8 @@ brain review          list provisional/quarantined memories; --approve ID… / -
                       --retaint re-checks session memories (provisional and quarantined) against their transcripts
 brain eval            code eval on the real pipeline (EVAL.md has the history)
 brain backup          Markdown mirror commit + pg_dump (14 dailies)
-brain nightly         reindex, prune decayed Hebbian links, re-check session memories' taint (tighten only), then auto-promote
+brain nightly         reindex code + docs, queue ADRs new or edited since the last run as decisions, prune decayed Hebbian
+                      links, re-check session memories' taint (tighten only), then auto-promote
                       provisional > 7 days, mirror, backup (LaunchAgent 03:30)
 brain lock-models     write the model choice to models.json + hindsight.env + oMLX settings; restarts oMLX and Hindsight
 brain rotate-token    new gateway token in secrets.env, the MCP entries (user + per-repo) and hooks; restarts the gateway; proves the old token gets 403.

@@ -118,6 +118,21 @@ All forks stay on upstream `main` until a patch is needed; patches go on `brain/
 - **PreCompact:** the hook's stdout becomes compaction instructions. The gateway also saves a deterministic working-state snapshot (from the transcript JSONL), which SessionStart(`compact`/`resume`) re-injects.
 - **No global `~/.claude/CLAUDE.md` existed.** The brain section is staged at `config/CLAUDE.global.md` and will be installed together with MCP and hooks.
 
+## han (testdouble/han, installed 2026-11-24 at the user's request)
+
+- **What it is:** Test Double's suite of Claude Code skills and agents (MIT). It covers evidence-based planning, investigation, TDD/refactor loops, code review, ADRs, runbooks and project docs, plus 22 adversarial specialist agents the skills dispatch. It is prompts and a few read-only shell helpers: no hooks, no MCP servers, nothing that runs at install time.
+- **Installed (user scope):** `han-documentation`, `han-coding`, `han-planning`, `han-research`, plus their dependencies `han-core` and `han-communication`. Left out:
+  - `han-github`: posts PR reviews and creates issues, which is outward-facing;
+  - `han-reporting`: stakeholder summaries for a team, not a solo repo;
+  - the opt-ins: feedback posts to testdouble/han; atlassian and linear need external MCP servers.
+- **Reviewed at commit abba73a** (the marketplace's main). `autoUpdate: false` is set on the `han` marketplace in `~/.claude/settings.json`, so new versions arrive only on purpose (`claude plugin marketplace update han`) and get read before use. That matters because a future version could add hooks, which run code on every tool call.
+- **Permissions it grants itself:** while one of its skills runs, it may run `git *`, `gh *`, `npx *`, test runners and build tools without a prompt. Brain's PreToolUse gates still apply: secrets in a commit are denied, and a protected-branch push asks. `npx` and `gh` reads count as remote fetches for taint.
+- **Cost:** ~12.8k tokens always-on in every session (`claude plugin details`). `han-core`'s agent roster is 5.6k of that. With han, the skill listing passed Claude Code's default budget: 1% of the context window × 4 chars/token, which is 10k tokens at 1M. Past that budget, the least-used skills drop to names only, among them han's planning/research skills and the claude.ai ones (docx, chrome, computer-use). `skillListingBudgetFraction: 0.016` (16k tokens; the full listing is 13.7k) keeps every description. `settings.json` was backed up first.
+- **How it meets brain:**
+  - han's ADR skill writes `docs/adr/*.md` (MADR-like: Considered Options, Decision, Consequences). Brain's ADR reader now keeps "Considered Options" (what was ruled out) and drops "Decision Drivers". The nightly job queues ADRs that are new or edited since the last run (`sync_adr_decisions`, keyed on the file hash), so they become decision memories without a re-bootstrap.
+  - Its plan and investigation artifacts are markdown under the repo and reach recall through the docs layer.
+  - The research-analyst agent's web reads sit in subagent transcripts, which the taint scan now covers.
+
 ## Gateway decisions
 
 - **Rerank once.** Hindsight's reranker provider is set to `rrf`. `RecallRequest.rerank` is a *decision-model* option, not a cross-encoder switch, so the provider is the only way. The gateway runs the single Qwen3-Reranker pass across memory, code and docs.

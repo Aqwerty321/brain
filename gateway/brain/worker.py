@@ -154,15 +154,16 @@ def retain_backfill(item: dict, repo: str | None) -> bool:
         try:
             if not await m.healthy():
                 raise RuntimeError("hindsight unavailable")
-            # the profile is re-derived on every bootstrap: identical -> nothing to do; changed -> the new one
-            # supersedes the old (otherwise each re-run would stack another live copy of the repo's commands)
+            # the profile is re-derived on every bootstrap, and an edited ADR is re-queued by the nightly sync:
+            # identical -> nothing to do; changed -> the new one supersedes the old (otherwise each re-run would
+            # stack another live copy)
             prior: list[str] = []
-            if item["source"] == "backfill:profile":
+            if item["source"] == "backfill:profile" or item["source"].startswith("backfill:adr:"):
                 with connect() as conn:
                     rows = conn.execute("SELECT document_id, content FROM brain.memory_docs WHERE repo IS NOT DISTINCT FROM %s "
-                                        "AND source='backfill:profile' AND status IN ('provisional','approved')", (repo,)).fetchall()
+                                        "AND source=%s AND status IN ('provisional','approved')", (repo, item["source"][:120])).fetchall()
                 if any(c == redact(item["content"])[0] for _, c in rows):
-                    return {"stored": True, "skipped": "profile unchanged"}
+                    return {"stored": True, "skipped": "unchanged"}
                 prior = [d for d, _ in rows]
             res = await m.retain(item["content"], kind=item["kind"], scope="repo" if repo else "global", repo=repo,
                                  source=item["source"][:120], context=item["source"].split(":")[1] if ":" in item["source"] else None,

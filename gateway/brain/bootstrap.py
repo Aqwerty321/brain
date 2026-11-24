@@ -40,8 +40,10 @@ IMPERATIVE = re.compile(r"(?i)^(use|keep|record|run|work|add|write|put|make|pref
                         r"read|start|stop|don't|do not|never|always|only)\b")
 SECTION_CHARS = 6000   # per rule section (2 Hindsight chunks)
 ADR_CHARS = 9000       # per ADR: decision subtree + rejected alternatives + consequences (3 chunks)
-ADR_SECTIONS = re.compile(r"(?i)^(decisions?|the decision|outcome|not chosen|alternatives?( considered)?|"
-                          r"rejected( alternatives| options)?|options considered|consequences)\b")
+# what was chosen, what was ruled out, what follows. Covers MADR and han's ADR template ("Considered Options";
+# its "Decision Drivers" is context, left out to keep the cap for the decision itself)
+ADR_SECTIONS = re.compile(r"(?i)^(decisions?(?! drivers)|the decision|outcome|not chosen|alternatives?( considered)?|"
+                          r"rejected( alternatives| options)?|options( considered)?|considered options|pros and cons|consequences)\b")
 DATE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 
 
@@ -169,9 +171,9 @@ def adr_decisions(slug: str, root: Path | None = None) -> list[dict]:
     out = []
     with connect() as conn:
         docs = conn.execute(
-            "SELECT id, rel_path, title FROM docs.documents WHERE repo=%s AND valid_to IS NULL AND "
+            "SELECT id, rel_path, title, sha256 FROM docs.documents WHERE repo=%s AND valid_to IS NULL AND "
             "(rel_path ~* '(^|/)(adr|adrs|decisions?)/' OR title ~* '^ADR[ -]?[0-9]')", (slug,)).fetchall()
-        for doc_id, rel, title in docs:
+        for doc_id, rel, title, sha in docs:
             nodes = conn.execute("SELECT level, title, text, start_line, COALESCE(subtree_end, end_line) "
                                  "FROM docs.nodes WHERE doc_id=%s ORDER BY start_line", (doc_id,)).fetchall()
             head = nodes[0][2] if nodes else ""
@@ -190,7 +192,45 @@ def adr_decisions(slug: str, root: Path | None = None) -> list[dict]:
             superseded = bool(status and re.search(r"(?i)supersed|deprecat|rejected", status.group(1)))
             out.append({"source": f"backfill:adr:{rel}", "kind": "decision",
                         "content": f"{title} ({rel}){' [STATUS: ' + status.group(1).strip()[:120] + ']' if status else ''}\n{body}",
-                        "timestamp": date.group(1) + "T12:00:00Z" if date else None, "superseded": superseded})
+                        "timestamp": date.group(1) + "T12:00:00Z" if date else None, "superseded": superseded, "sha": sha})
+    return out
+
+
+def sync_adr_decisions(slug: str, root: Path | None = None, dry_run: bool = False) -> dict:
+    """Queue ADRs written or edited since brain last saw them (the nightly job runs this after reindexing docs):
+    a new ADR, say from han's architectural-decision-record skill, becomes a decision memory without a
+    re-bootstrap; an ADR whose FILE changed is re-retained and the worker supersedes its old copy. The trigger is
+    the file's hash (kv `adr.<slug>`), not the extracted text, so a change in extraction rules or a docs rebuild
+    causes no churn. ADRs whose memory the user rejected are left alone."""
+    items = adr_decisions(slug, root)
+    out = {"new": [], "changed": []}
+    with connect() as conn:
+        row = conn.execute("SELECT v FROM brain.kv WHERE k=%s", (f"adr.{slug}",)).fetchone()
+        seen: dict = dict(row[0]) if row else {}
+        stored: dict[str, set] = {}
+        for src, st in conn.execute("SELECT source, status FROM brain.memory_docs WHERE repo=%s AND source LIKE 'backfill:adr:%%'",
+                                    (slug,)).fetchall():
+            stored.setdefault(src, set()).add(st)
+        pending = {r[0] for r in conn.execute("SELECT payload->>'source' FROM brain.events WHERE kind='backfill.retain' "
+                                              "AND status='pending' AND scope=%s", (slug,)).fetchall()}
+        for it in items:
+            src, sha = it["source"], it.get("sha")
+            have = stored.get(src[:120], set())
+            if src in pending or "rejected" in have or (have and src not in seen):
+                seen[src] = sha     # queued already / the user's call / retained before hashes were kept: baseline
+                continue
+            if have and seen[src] == sha:
+                continue
+            out["changed" if have else "new"].append(it["source"].split(":", 2)[2])
+            seen[src] = sha
+            if not dry_run:
+                conn.execute("INSERT INTO brain.events (kind, scope, payload) VALUES ('backfill.retain', %s, %s::jsonb)",
+                             (slug, json.dumps(it)))
+        if not dry_run:
+            conn.execute("INSERT INTO brain.kv (k, v) VALUES (%s, %s::jsonb) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, "
+                         "updated_at=now()", (f"adr.{slug}", json.dumps(seen)))
+            if out["new"] or out["changed"]:
+                conn.execute("NOTIFY brain_events")
     return out
 
 

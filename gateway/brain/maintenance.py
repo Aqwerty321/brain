@@ -106,6 +106,10 @@ def nightly() -> dict:
         try:
             rep = index_repo(Path(root), slug=slug, verbose=False)
             index_repo_docs(Path(root), slug)
+            from .bootstrap import sync_adr_decisions
+            adr = sync_adr_decisions(slug, Path(root))   # ADRs written or edited since the last run -> decision memories
+            if adr["new"] or adr["changed"]:
+                out.setdefault("adr_synced", {})[slug] = adr
             if rep.files_changed:
                 from .models import cfg as mcfg
                 if mcfg().get("locked"):
