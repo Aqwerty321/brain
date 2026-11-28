@@ -77,6 +77,10 @@ def suite_rows(suite: str, label: str = "cli") -> list[dict]:
                  "result": (f"used@1 {m['used@1']:.2f} · used@3 {m['used@3']:.2f} · used@any {m['used@any']:.2f} · MRR {m['mrr']:.2f}, "
                             f"{d['misses']} misses") if m["judgeable"] else "not enough logged usage yet",
                  "latency": "-"}]
+        b = d.get("bundle") or {}
+        if b.get("bodies_not_resent"):   # the session evidence bundle's effect (ROADMAP)
+            rows.append({"suite": "usage", "set": "evidence bundle, last 7 d",
+                         "result": f"{b['bodies_not_resent']} code bodies not resent ({b['lines_saved']} lines)", "latency": "-"})
         ab = d.get("ablation") or {}
         off, on = ab.get("aliases=0", {}), ab.get("aliases=1", {})
         if off.get("n", 0) >= ALIAS_MIN_N:   # the alias map's re-test on real usage (ROADMAP)

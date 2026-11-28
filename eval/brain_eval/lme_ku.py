@@ -79,39 +79,63 @@ def order(results: list[dict], scores: list[float], beta: float) -> list[dict]:
 
 
 async def main_async(a) -> dict:
+    from brain.jobs import pressure_ok, wait_for_normal
     data = [q for q in json.loads(LME.read_text()) if q["question_type"] == "knowledge-update"]
     sample = random.Random(a.seed).sample(data, min(a.n, len(data)))
     models = Models()
-    c = httpx.Client(base_url=HS, timeout=180)
-    per = []
+    c = httpx.Client(base_url=HS, timeout=600)   # Hindsight may be consolidating the previous question
+    per, errors = [], []
+    out_path = RESULTS / f"lme_ku_{time.strftime('%Y%m%d-%H%M%S')}.json"
+    RESULTS.mkdir(exist_ok=True)
     try:
         run = time.strftime("%H%M%S")
         for q in sample:
+            if not pressure_ok() and not wait_for_normal(1800):
+                errors.append({"question": q["question"], "error": "memory pressure stayed critical: skipped"})
+                continue
             bank = f"lme-ku-{run}-{q['question_id'][:8]}"   # unique per run: no stale queued work can attach
-            ingest(c, bank, q)
-            res = c.post(f"/v1/default/banks/{bank}/memories/recall", json={"query": q["question"], "max_tokens": 2000}).json()
-            results = res.get("results", [])[:16]
-            texts = [r["text"] for r in results]
-            scores = await models.rerank(q["question"], [t[:800] for t in texts]) if texts else []
-            reranked = [r for _, r in sorted(zip(scores, results, strict=True), key=lambda x: -x[0])]
-            recency = order(results, scores, a.beta)
-            row = {"question": q["question"], "answer": str(q["answer"]), "facts": len(results)}
-            for name, lst in (("hindsight", results), ("rerank", reranked), ("recency", recency)):
-                tops = [r["text"] for r in lst]
-                row[name] = {k: answer_hit(str(q["answer"]), tops[:k]) for k in (1, 3)}
-            row["top3_rerank"] = [r["text"][:160] for r in reranked[:3]]
+            try:
+                row = await one_question(c, models, bank, q, a.beta)
+            except Exception as e:   # one question's failure (a timeout) must not lose the others
+                errors.append({"question": q["question"], "error": repr(e)[:300]})
+                continue
+            finally:
+                drop_bank(c, bank)   # scratch eval bank
             per.append(row)
-            drop_bank(c, bank)   # scratch eval bank
             print(json.dumps({k: row[k] for k in ("question", "hindsight", "rerank", "recency")}), flush=True)
+            out_path.write_text(json.dumps({"partial": True, "per_question": per, "errors": errors}, indent=1))
     finally:
         await models.close()
     n = len(per) or 1
     summary = {name: {f"hit@{k}": round(sum(r[name][k] for r in per) / n, 3) for k in (1, 3)}
                for name in ("hindsight", "rerank", "recency")}
-    out = {"name": f"lme_ku n={len(per)} seed={a.seed} beta={a.beta}", "summary": summary, "per_question": per}
-    RESULTS.mkdir(exist_ok=True)
-    (RESULTS / f"lme_ku_{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(json.dumps(out, indent=1))
+    out = {"name": f"lme_ku n={len(per)} of {len(sample)} seed={a.seed} beta={a.beta}", "summary": summary, "per_question": per,
+           "errors": errors}
+    out_path.write_text(json.dumps(out, indent=1))
+    if per and a.record:
+        from brain.evals import record
+        s = summary
+        record([{"suite": "lme-ku", "set": f"LongMemEval knowledge-update, {len(per)} q (oracle, user turns)",
+                 "result": " · ".join(f"{k} hit@1 {s[k]['hit@1']:.2f} hit@3 {s[k]['hit@3']:.2f}"
+                                      for k in ("hindsight", "rerank", "recency")),
+                 "latency": "-"}])
     return out
+
+
+async def one_question(c: httpx.Client, models: Models, bank: str, q: dict, beta: float) -> dict:
+    ingest(c, bank, q)
+    res = c.post(f"/v1/default/banks/{bank}/memories/recall", json={"query": q["question"], "max_tokens": 2000}).json()
+    results = res.get("results", [])[:16]
+    texts = [r["text"] for r in results]
+    scores = await models.rerank(q["question"], [t[:800] for t in texts]) if texts else []
+    reranked = [r for _, r in sorted(zip(scores, results, strict=True), key=lambda x: -x[0])]
+    recency = order(results, scores, beta)
+    row = {"question": q["question"], "answer": str(q["answer"]), "facts": len(results)}
+    for name, lst in (("hindsight", results), ("rerank", reranked), ("recency", recency)):
+        tops = [r["text"] for r in lst]
+        row[name] = {k: answer_hit(str(q["answer"]), tops[:k]) for k in (1, 3)}
+    row["top3_rerank"] = [r["text"][:160] for r in reranked[:3]]
+    return row
 
 
 def main() -> None:
@@ -119,6 +143,7 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=10)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--beta", type=float, default=0.15)
+    ap.add_argument("--record", action="store_true", help="append the result to EVAL.md's self-eval table")
     a = ap.parse_args()
     out = asyncio.run(main_async(a))
     print(json.dumps({"name": out["name"], "summary": out["summary"]}))

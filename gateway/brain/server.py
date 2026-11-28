@@ -467,6 +467,9 @@ async def code_context(query_or_symbol: str, repo: str | None = None, token_budg
     t0 = time.perf_counter()
     text = await asyncio.to_thread(cc.query, query_or_symbol, max(800, min(token_budget, 8000)) * 4, 8, seen)
     items = [{"layer": "code", "id": f"{m.group(1)}:{m.group(2)}-{m.group(3)}"} for m in SPAN_LINE.finditer(text)]
+    reused = [int(b) - int(a) + 1 for a, b in BUNDLE_REF.findall(text)]
+    if reused:   # the evidence bundle's effect, measured: bodies not resent and their lines
+        items.append({"layer": "bundle", "id": f"reused:{len(reused)}:{sum(reused)}"})
     await log_activation("code_context", bound[0] if bound else None, repo, query_or_symbol, items,
                          (time.perf_counter() - t0) * 1000)
     if bound and seen["new"]:
@@ -479,6 +482,7 @@ async def code_context(query_or_symbol: str, repo: str | None = None, token_budg
     return text
 
 
+BUNDLE_REF = re.compile(r"\(lines (\d+)-(\d+) were shown in this conversation minutes ago")
 SPAN_LINE = re.compile(r"^\[\d+\] \w+ \S+\s+(\S+?):(\d+)-(\d+)", re.M)   # "[1] function name  path:12-30 ..."
 BUNDLE_WINDOW = "10 minutes"   # only recent serves count: Claude Code may clear old tool results without a hook
 

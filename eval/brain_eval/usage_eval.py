@@ -59,6 +59,7 @@ def collect(days: int, window_min: int) -> list[dict]:
                 "AND ts > %s AND ts <= %s + make_interval(mins => %s) AND path IS NOT NULL", (sid, ts, ts, window_min))}
             paths = [item_path(it, doc_paths) for it in (items or [])]
             rows.append({"id": aid, "tool": tool, "repo": repo, "query": query, "paths": paths, "used": sorted(used),
+                         "bundle": [it for it in (items or []) if it.get("layer") == "bundle"],
                          "judgeable": bool(used) and any(paths), "first": first_used(paths, used)})
     return rows
 
@@ -96,7 +97,9 @@ def run(days: int = 30, window_min: int = 10, ablate: str | None = None) -> dict
     by_tool = defaultdict(list)
     for r in rows:
         by_tool[r["tool"]].append(r)
+    bundle = [it["id"].split(":") for r in rows for it in r.get("bundle", [])]
     res = {"name": f"usage (last {days} d, {window_min} min window)", "all": metrics(rows),
+           "bundle": {"bodies_not_resent": sum(int(b[1]) for b in bundle), "lines_saved": sum(int(b[2]) for b in bundle)},
            "by_tool": {t: metrics(rs) for t, rs in sorted(by_tool.items())},
            "misses": [{"tool": r["tool"], "query": r["query"][:160], "returned": [p for p in r["paths"] if p][:3],
                        "opened": r["used"][:5]} for r in rows if r["judgeable"] and not r["first"]]}
