@@ -1,5 +1,6 @@
 """Heavy-job lease + memory-pressure gate + start-up reconciler, and the guardrail anti-nag. Real database."""
 import asyncio
+import os
 import uuid
 from pathlib import Path
 
@@ -9,6 +10,12 @@ from brain import jobs, server
 from brain.db import connect
 
 CWD = str(Path(__file__).resolve().parents[1])   # inside the registered `brain` repo
+
+
+@pytest.fixture(autouse=True)
+def own_lock(monkeypatch):
+    """A lock key of the tests' own: a real job (a reindex, the nightly) may hold brain's lease while they run."""
+    monkeypatch.setattr(jobs, "LOCK", 0x7079_7465_7374)
 
 
 @pytest.fixture
@@ -60,15 +67,18 @@ def test_reconciler_marks_interrupted_runs_and_refreshes_their_repo(tag, monkeyp
     refreshed = []
     monkeypatch.setattr(jobs, "refresh_repo", lambda root, slug, who, wait_s: refreshed.append((slug, who)) or {"repo": slug})
     with connect() as c:   # a run whose process died: its record is open, nobody holds the lock
-        jid = c.execute("INSERT INTO brain.jobs (job, who, pid) VALUES ('refresh:brain', 'gateway', 1) RETURNING id").fetchone()[0]
+        jid = c.execute("INSERT INTO brain.jobs (job, who, pid) VALUES ('refresh:brain', 'gateway', 99999999) RETURNING id").fetchone()[0]
+        live = c.execute("INSERT INTO brain.jobs (job, who, pid) VALUES ('refresh:live', 'cli', %s) RETURNING id",
+                         (os.getpid(),)).fetchone()[0]   # a run whose process is still there
     try:
         out = jobs.reconcile()
         assert "refresh:brain" in out["interrupted"] and ("brain", "reconciler") in refreshed
         with connect() as c:
             assert c.execute("SELECT outcome FROM brain.jobs WHERE id=%s", (jid,)).fetchone() == ("interrupted",)
+            assert c.execute("SELECT finished_at FROM brain.jobs WHERE id=%s", (live,)).fetchone() == (None,)   # left alone
     finally:
         with connect() as c:
-            c.execute("DELETE FROM brain.jobs WHERE id=%s", (jid,))
+            c.execute("DELETE FROM brain.jobs WHERE id IN (%s, %s)", (jid, live))
 
 
 # ------------------------------------------------------------------------------------------------ guardrail anti-nag

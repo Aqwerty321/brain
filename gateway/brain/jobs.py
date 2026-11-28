@@ -106,16 +106,29 @@ def refresh_repo(root: Path, slug: str, who: str = "gateway", wait_s: float = 0.
         return None
 
 
+def _alive(pid: int | None) -> bool:
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def reconcile() -> dict:
-    """Gateway start-up: runs that never finished (no live holder) are marked interrupted, and the repos they were
-    indexing, or whose chunks still lack vectors, are refreshed."""
+    """Gateway start-up: runs that never finished and whose process is gone are marked interrupted, and the repos they
+    were indexing, or whose chunks still lack vectors, are refreshed."""
     out: dict = {"interrupted": [], "refreshed": []}
     with connect(autocommit=True) as conn:
         if not conn.execute("SELECT pg_try_advisory_lock(%s)", (LOCK,)).fetchone()[0]:
             return out   # a job is running right now (the nightly CLI, say): nothing was interrupted
         try:
+            dead = [i for i, pid in conn.execute("SELECT id, pid FROM brain.jobs WHERE finished_at IS NULL") if not _alive(pid)]
             out["interrupted"] = [r[0] for r in conn.execute(
-                "UPDATE brain.jobs SET finished_at=now(), outcome='interrupted' WHERE finished_at IS NULL RETURNING job")]
+                "UPDATE brain.jobs SET finished_at=now(), outcome='interrupted' WHERE id = ANY(%s) RETURNING job", (dead,))]
         finally:
             conn.execute("SELECT pg_advisory_unlock(%s)", (LOCK,))
         slugs = {j.split(":", 1)[1] for j in out["interrupted"] if ":" in j}

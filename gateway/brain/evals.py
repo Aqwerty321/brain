@@ -20,6 +20,7 @@ EVAL_MD = ROOT / "EVAL.md"
 SECTION = "## Self-eval (automatic: `brain eval all --record`, weekly in the nightly job)"
 HEADER = "| Date | Suite | Set | Result | p50 / p95 ms |\n|---|---|---|---|---|"
 SUITES = ("code", "recall", "docs", "usage")
+ALIAS_MIN_N = 20   # judgeable real code_context queries before the alias on/off comparison is worth a row
 
 
 def _run(module: str, *args: str, timeout: int = 3600) -> list[dict]:
@@ -70,12 +71,20 @@ def suite_rows(suite: str, label: str = "cli") -> list[dict]:
                         "latency": f"{m['p50_ms']} / -"})
         return out
     if suite == "usage":
-        d = _run("usage_eval", "--days", "7")[-1]
+        d = _run("usage_eval", "--days", "7", "--ablate", "aliases")[-1]
         m = d["all"]
-        return [{"suite": "usage", "set": f"last 7 d, {m['judgeable']} of {m['activations']} retrievals judgeable",
+        rows = [{"suite": "usage", "set": f"last 7 d, {m['judgeable']} of {m['activations']} retrievals judgeable",
                  "result": (f"used@1 {m['used@1']:.2f} · used@3 {m['used@3']:.2f} · used@any {m['used@any']:.2f} · MRR {m['mrr']:.2f}, "
                             f"{d['misses']} misses") if m["judgeable"] else "not enough logged usage yet",
                  "latency": "-"}]
+        ab = d.get("ablation") or {}
+        off, on = ab.get("aliases=0", {}), ab.get("aliases=1", {})
+        if off.get("n", 0) >= ALIAS_MIN_N:   # the alias map's re-test on real usage (ROADMAP)
+            rows.append({"suite": "usage", "set": f"code_context aliases off vs on, {off['n']} real queries",
+                         "result": f"used@1 {off['used@1']:.2f} vs {on['used@1']:.2f} · "
+                                   f"used@any {off['used@any']:.2f} vs {on['used@any']:.2f}",
+                         "latency": "-"})
+        return rows
     raise ValueError(suite)
 
 
