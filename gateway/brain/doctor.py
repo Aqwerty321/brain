@@ -239,7 +239,9 @@ def _jobs_row() -> list[tuple[str, str, str]]:
                                 (LOCK >> 32, LOCK & 0xFFFFFFFF)).fetchone()[0]
             night = conn.execute("SELECT outcome, started_at FROM brain.jobs WHERE job='nightly' AND finished_at IS NOT NULL "
                                  "ORDER BY id DESC LIMIT 1").fetchone()
-            bad = conn.execute("SELECT job, outcome FROM brain.jobs WHERE finished_at > now() - interval '7 days' AND outcome <> 'ok' "
+            # each job judged by its latest run this week: a failure a later run fixed is history, not a warning
+            bad = conn.execute("SELECT job, outcome FROM (SELECT DISTINCT ON (job) job, outcome, id FROM brain.jobs "
+                               "WHERE finished_at > now() - interval '7 days' ORDER BY job, id DESC) last WHERE outcome <> 'ok' "
                                "ORDER BY id DESC LIMIT 3").fetchall()
         lvl = pressure_level()
         note = (f"running {run[0]} ({run[1]}) since {run[2]:%H:%M}" if run else "lease held (a job is starting)" if held else "idle")
