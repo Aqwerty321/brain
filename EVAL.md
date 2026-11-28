@@ -7,7 +7,7 @@ Every change to models, patches or fusion weights gets a row. Harness: `eval/bra
 | Set | Source | Size | Ground truth | Status |
 |---|---|---|---|---|
 | `code_stratakinesis` | ~/stratakinesis snapshot (HEAD 95aacd3 + working tree, see `eval/data/raw/stratakinesis/SNAPSHOT.txt`), scip-python 0.6.8 | ~170 queries over 5,256 symbol chunks | SCIP symbol keys | generating; hand-check sample pending with you |
-| memory (synthetic multi-session + LongMemEval subset) | — | — | memory ids, current-vs-superseded | not started |
+| memory (synthetic multi-session + LongMemEval subset) | LongMemEval-S (`longmemeval_s_cleaned.json`), knowledge-update | 8 of 78 q (seed 7), ~50 sessions each | gold answer; the local LLM judges each recalled fact | LongMemEval subset done 2026-11-29 ("LongMemEval knowledge-update"); synthetic multi-session not started |
 | docs | 3–5 long docs (you to choose) | ~50 | doc-tree node ids | not started |
 
 Query types (code): `locate` (LLM, no identifiers), `handled` (LLM, "where is … handled"), `callers` (template, GT = production callers via SCIP calls), `symbol` (template identifier lookup).
@@ -305,7 +305,54 @@ plus the local LLM.
 | stratakinesis 27 q | 0.81 · 0.89 · 0.864 | 0.81 · 0.93 · 0.873 | 0.81 · 0.93 · 0.873 |
 
 Before the fix, beta 0.15 cost the brain set one hit@1 (MRR 0.586 → 0.567): the leaked observation was what moved up.
-Latencies in these runs (p50 ~770 ms) are not comparable with the table below: LongMemEval extraction ran alongside.
+Latencies in these runs (p50 ~770 ms) are not comparable with the self-eval rows: LongMemEval extraction ran alongside
+(uncontended numbers: "LongMemEval knowledge-update").
+
+## LongMemEval knowledge-update (2026-11-28/29)
+
+Does recall put a fact's **updated** value first? 8 knowledge-update questions (seed 7) from LongMemEval-S: about 50
+sessions each, most of them unrelated. Their user turns go through Hindsight's real retain pipeline (the locked LLM)
+into a scratch bank, oldest first and dated; Hindsight's top 16 facts for the question are reranked by brain's
+cross-encoder, and the local LLM judges each fact once: does it state the up-to-date answer? `eval/brain_eval/lme_ku.py`;
+every candidate and judgment is kept (`eval/results/lme_ku_20261128-230607.json`), so `--rescore` tries other recency
+strengths offline.
+
+| Order | hit@1 | hit@3 |
+|---|---|---|
+| Hindsight's own | 0.25 | 0.50 |
+| brain's rerank (recency off) | 0.38 | 0.88 |
+| rerank + recency, beta 0.02–0.1 | 0.62 | 0.88 |
+| **rerank + recency, beta 0.15–0.5** | **0.75** | 0.88 |
+
+**Why rerank misses.** The cross-encoder scores relevance, not currency, and an old value is as relevant as its
+update: "three tops from H&M" 0.9993 vs "already owns five tops" 0.9957; "5-6 hours on the sculpture" 0.9999 vs
+"10-12 hours" 0.9996; Dr. Smith "every two weeks" 0.993 vs "every week" 0.928 (flips from beta 0.15). No question that
+rerank got right is lost at any beta up to 0.5.
+
+**Left.** "Baseballs added in the first three months" asks about an earlier period: the gold fact (15, July) ranks
+second behind "20 in the past few months" (December) with or without recency. "Where am I staying in Hawaii" has no
+fact stating it in the top 16 (the only Oahu fact, a hike, scores 0.035): an extraction or retrieval miss, not an
+ordering one.
+
+**First run, keyword-scored** (7 q, the first lme-ku self-eval row): recency hit@1 0.71 vs rerank 0.43, but keyword
+overlap counted "every two weeks" as "every week" and "5-6 hours" as "10-12 hours"; an 8th question failed on an
+assistant-only session (empty content, 422; now skipped). The judged run's own printout used the eval's first recency
+formula (uncentred: recency hit@1 0.62); this table and its self-eval row are rescored with recall's rule
+(`server.recency_factors`).
+
+**Decision (2026-11-29): `recall_recency_beta` 0.15** in `config/brain.json`, the smallest beta that reaches 0.75.
+Recall sets re-run with that config (balanced, recency off → on): brain hit@1 0.46 · hit@3 0.65 · MRR 0.586 both;
+graphkv 0.77 · 0.85 · 0.811 both; stratakinesis hit@3 0.89 → 0.93, MRR 0.864 → 0.873. (The brain set's MRR moved
+0.591 → 0.586 since 2026-11-28 with recency off too: the repo was reindexed.) Caveat: 8 questions, and the gain is 3
+of them; the mechanism (an old value and its update score near-equal) is the reason to take it. 0 turns it off.
+
+**Latency, nothing else running.** Recall-set p50 brain 469 · graphkv 453 · stratakinesis 446 ms (p95 ≤ 488),
+against 429 · 414 · 415 on 2026-11-28. Recency costs nothing measurable (same p50 on and off); the observations'
+source facts cost about 1 ms per Hindsight call (p50 145.4 → 146.4 ms, 104 calls each). The growth is Hindsight's arm:
+per-bank recall 186 ms p50 inside the fused pipeline (145 ms alone), the arms 216 ms in all, against 110–135 ms on
+2026-11-23. The rerank (16 × 300 chars) takes 236 ms, the status lookup 12 ms.
+
+Scratch banks: the eval's first cleanup cancelled nothing; the leftovers and the sweep are in NOTES.md.
 
 ## Self-eval (automatic: `brain eval all --record`, weekly in the nightly job)
 
@@ -318,3 +365,4 @@ Latencies in these runs (p50 ~770 ms) are not comparable with the table below: L
 | 2026-11-28 | docs | eval-stratakinesis 41 q | hit@1 0.61 · hit@3 0.78 · MRR 0.72 (summaries ablation: MRR 0.71, 113/375 summarised) | 1.9 / - |
 | 2026-11-28 | usage | last 7 d, 3 of 3 retrievals judgeable | used@1 0.00 · used@3 0.00 · used@any 0.00 · MRR 0.00, 3 misses | - |
 | 2026-11-28 | lme-ku | LongMemEval-S knowledge-update, 7 q (keyword-scored: overcounts, see "LongMemEval knowledge-update") | hindsight hit@1 0.29 hit@3 0.43 · rerank hit@1 0.43 hit@3 0.86 · recency hit@1 0.71 hit@3 0.86 | - |
+| 2026-11-29 | lme-ku | LongMemEval-S knowledge-update, 8 q (~50 sessions each, user turns; LLM-judged; recency beta 0.15, rescored with recall's rule) | hindsight hit@1 0.25 hit@3 0.50 · rerank hit@1 0.38 hit@3 0.88 · recency hit@1 0.75 hit@3 0.88 | - |

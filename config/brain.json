@@ -8,5 +8,6 @@
   "/private/*"
  ],
  "verification_gate": true,
- "recall_default": "balanced"
+ "recall_default": "balanced",
+ "recall_recency_beta": 0.15
 }

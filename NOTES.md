@@ -210,9 +210,12 @@ Source: a subagent read ~30 files via `gh api`, read-only. Its findings were ver
 - **Hindsight keeps a deleted bank's queued operations.** Recreating a bank under the same name picked ~95 of them back
   up; cancel them first (`DELETE /v1/default/banks/{bank}/operations/{op}`). The operations list caps `limit` at 100:
   the first `lme_ku.drop_bank` asked for 200, got a 422, read it as "nothing queued" and cancelled nothing, so work
-  still running after the delete left 301 units under 6 bank ids with no bank. A running operation is cancelled
-  cooperatively and can still write, so `drop_bank` now waits until nothing is pending or processing, and the eval
-  re-creates and deletes each of its scratch banks once more at the end (`--sweep` for leftovers).
+  still running after the delete left rows under bank ids with no bank: 336 units, 34 documents, 61 chunks, 518
+  entities and 5,466 links under 9 ids after three runs (the third started before the fix). A running operation is
+  cancelled cooperatively and can still write, so `drop_bank` now waits until nothing is pending or processing, and
+  the eval re-creates and deletes each of its scratch banks once more at the end (`--sweep` for leftovers). That
+  works on orphans: a bank delete purges every table by `bank_id` (`purge_bank_rows` in the vendored Hindsight), not
+  through the bank row. Claude Code's removal check stops the sweep when Claude runs it: the user runs it.
 - **Hindsight observations have no document of their own.** Recall returns observations (Hindsight's consolidation of
   several facts) with `document_id: null`, and brain's quarantine filter was keyed on document ids, so a quarantined
   retain came back through its observation (found when a recency trial moved one to the top of a recall-set query).
