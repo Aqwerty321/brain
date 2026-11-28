@@ -11,6 +11,7 @@ index never silently hands out wrong code.
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 import re
 import time
 from dataclasses import dataclass, field
@@ -40,9 +41,17 @@ CHANGED_RE = re.compile(r"\b(what('?s| has| have)?\s+changed|changes?\s+since|ch
 IMPACT_RE = re.compile(
     r"\b(impact|blast radius|what (would|will|might|could) break|affected by|dependents? of|who depends on|"
     r"tests? (for|covering|that (cover|exercise|test|call))|which tests|safe to (change|rename|remove|delete))\b", re.I)
+HOTSPOT_RE = re.compile(r"\b(largest|biggest|longest|most[- ](called|used|referenced|depended[- ]on)|hot ?spots?|fan[- ]in)\b", re.I)
+SCOPE_RE = re.compile(r"\b(?:in|under|within)\s+[`'\"]?([\w./-]*[./][\w./-]*)")
+TEST_PATH_SQL = r"(^|/)(tests?|testing)/|(^|/)test_[^/]*$|_test\.\w+$|\.(spec|test)\.\w+$"
 DEFINITION_RE = re.compile(r"\b(where\s+(is|are)\s+.+?\s+defined|definition\s+of|defined)\b", re.I)
 IDENT = re.compile(r"`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)|\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[a-z0-9]+_[a-z0-9_]+|[A-Z][A-Z0-9_]{3,})\b")
 FILE_LINE = re.compile(r"([\w./-]+\.\w{1,5}):(\d+)")
+
+
+# The session evidence bundle for the current query (set by CodeContext.query): {"old": {evidence_id: lines shown
+# recently in this conversation context}, "new": {...}}; None when the call can't be tied to a context.
+_SEEN: ContextVar[dict | None] = ContextVar("brain_seen_evidence", default=None)
 
 
 @dataclass
@@ -75,6 +84,8 @@ def identifiers(query: str) -> list[str]:
 def classify(query: str) -> str:
     if CHANGED_RE.search(query):
         return "changed"
+    if HOTSPOT_RE.search(query):
+        return "hotspots"
     if OUTLINE_RE.search(query):
         return "outline"
     if SUBCLASS_RE.search(query) and identifiers(query):
@@ -238,7 +249,14 @@ class CodeContext:
         return [m[q] for q in qualnames if q in m]
 
     # ------------------------------------------------------------------ main entry
-    def query(self, query: str, budget_chars: int = 6000, k: int = 8) -> str:
+    def query(self, query: str, budget_chars: int = 6000, k: int = 8, seen: dict | None = None) -> str:
+        handle = _SEEN.set(seen)
+        try:
+            return self._query(query, budget_chars, k)
+        finally:
+            _SEEN.reset(handle)
+
+    def _query(self, query: str, budget_chars: int, k: int) -> str:
         t0 = time.perf_counter()
         intent = classify(query)
         out: list[str] = []
@@ -255,6 +273,8 @@ class CodeContext:
                 body = self._outline(conn, query)
             elif intent == "subclasses":
                 body = self._subclasses(conn, query)
+            elif intent == "hotspots":
+                body = self._hotspots(conn, query)
             elif intent == "definition":
                 body = self._definition(conn, query, k)
                 if not body:
@@ -295,9 +315,16 @@ class CodeContext:
         src = ev.get("lines") or []
         if snippet_lines and src:
             seg = src[start - 1 : min(end, start - 1 + snippet_lines)]
+            evid, seen = ev.get("evidence_id"), _SEEN.get()
+            if seen is not None and evid and seg and seen["old"].get(evid, 0) >= len(seg):
+                lines.append(f"    (lines {start}-{start + len(seg) - 1} were shown in this conversation minutes ago and are "
+                             f"unchanged, ev:{evid}; Read them if they are no longer in context)")
+                return lines
             lines.extend(f"    {start + i:>5}| {l}" for i, l in enumerate(seg))
             if end - start + 1 > snippet_lines:
                 lines.append(f"    …     ({end - start + 1 - snippet_lines} more lines)")
+            if seen is not None and evid:
+                seen["new"][evid] = max(len(seg), seen["new"].get(evid, 0))
         return lines
 
     def _definition(self, conn, query: str, k: int) -> list[str]:
@@ -461,6 +488,33 @@ class CodeContext:
             depth[key] = depth.get(parent, -1) + 1 if parent in depth else 0
             sig = source_signature(lines, s_, e_) or q
             out.append(f"{'  ' * depth[key]}{s_:>5}-{e_:<5} {sig}")
+        return out
+
+    def _hotspots(self, conn, query: str) -> list[str]:
+        """Largest and most-called functions/methods (or classes), optionally under a path: where to look first in an
+        unfamiliar area, and what a change would ripple through. Tests are left out of "largest"."""
+        m = SCOPE_RE.search(query)
+        scope = m.group(1).strip("`'\"").lstrip("./").rstrip("/") if m else ""
+        like = f"%{scope}%" if scope else "%"
+        kinds = ["class"] if re.search(r"\bclass(es)?\b", query, re.I) else ["function", "method"]
+        size = bool(re.search(r"largest|biggest|longest|hot ?spot", query, re.I))
+        calls = bool(re.search(r"called|used|referenced|depended|fan[- ]in|hot ?spot", query, re.I))
+        out = [f"hotspots{' under ' + scope if scope else ''} ({' / '.join(kinds)}):"]
+        if size:
+            rows = conn.execute(
+                "SELECT kind, qualname, path, start_line, end_line FROM code.symbols WHERE repo=%s AND valid_to IS NULL "
+                "AND kind = ANY(%s) AND path LIKE %s AND path !~ %s ORDER BY end_line - start_line DESC, path LIMIT 10",
+                (self.slug, kinds, like, TEST_PATH_SQL)).fetchall()
+            out.append("  largest (lines):")
+            out += [f"    {e - s + 1:>5}  {k} {q}  {p}:{s}-{e}" for k, q, p, s, e in rows] or ["    (none)"]
+        if calls:
+            rows = conn.execute(
+                "SELECT s.kind, s.qualname, s.path, s.start_line, s.end_line, count(DISTINCT e.src) AS n FROM code.edges e "
+                "JOIN code.symbols s ON s.repo = e.repo AND s.key = e.dst AND s.valid_to IS NULL "
+                "WHERE e.repo=%s AND e.kind IN ('calls','references') AND s.kind = ANY(%s) AND s.path LIKE %s "
+                "GROUP BY 1, 2, 3, 4, 5 ORDER BY n DESC, 3 LIMIT 10", (self.slug, kinds, like)).fetchall()
+            out.append("  most called (distinct calling files/symbols):")
+            out += [f"    {n:>5}  {k} {q}  {p}:{s}-{e}" for k, q, p, s, e, n in rows] or ["    (none)"]
         return out
 
     def _subclasses(self, conn, query: str) -> list[str]:

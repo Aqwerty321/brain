@@ -215,6 +215,46 @@ def runs_tests(cmd: str, _depth: int = 0) -> bool:
     return False
 
 
+GIT_OPTS_WITH_VALUE = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env"})
+
+
+def git_runs(cmd: str, _depth: int = 0) -> list[tuple[str, list[str]]]:
+    """(subcommand, its arguments) for every git invocation this command line executes, e.g. `git -C repo commit -m "x"`
+    gives ("commit", ["-m", "_q_"]) (quoted arguments become "_q_"). git named in heredoc data, a quoted string or a
+    comment is not an invocation."""
+    out: list[tuple[str, list[str]]] = []
+    for seg in segments(_strip_data_heredocs(cmd or "")):
+        name, args = _words(seg)
+        if name in SHELLS and _depth < 2:
+            for q in QUOTED.findall(seg):
+                out += git_runs(q[1:-1], _depth + 1)
+            continue
+        if name != "git":
+            continue
+        plain = QUOTED.sub(" _q_ ", " ".join(args)).split()
+        i = 0
+        while i < len(plain) and plain[i].startswith("-"):
+            i += 2 if plain[i] in GIT_OPTS_WITH_VALUE else 1
+        if i < len(plain):
+            out.append((plain[i], plain[i + 1:]))
+    return out
+
+
+PROTECTED_REF = re.compile(r"(^|[:+/])(main|master|release|production|prod)$")
+
+
+def git_push_needs_asking(cmd: str) -> bool:
+    """A push that force-updates (--force, -f, --force-with-lease, --mirror, a +refspec) or targets a protected branch."""
+    for sub, args in git_runs(cmd):
+        if sub != "push":
+            continue
+        if any(a in ("-f", "--mirror") or a.startswith("--force") or (a.startswith("+") and len(a) > 1) for a in args):
+            return True
+        if any(PROTECTED_REF.search(a) for a in args if not a.startswith("-")):
+            return True
+    return False
+
+
 def only_viewers(cmd: str) -> bool:
     """Is every simple command in this line a read-only viewer (cat/grep/tail/...)?"""
     names = [n for n, _ in map(_words, segments(_strip_data_heredocs(cmd or ""))) if n]

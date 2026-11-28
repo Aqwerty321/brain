@@ -110,16 +110,19 @@ def recall_cfg(depth: str = "auto") -> dict:
             "passage": os.getenv("BRAIN_RECALL_PASSAGE", "1") == "1"}
 
 
-async def recall_candidates(query: str, scope: str, repo: str | None) -> list[dict]:
-    """Run the memory / code / docs arms in parallel; candidates carry their per-arm rank."""
+async def recall_candidates(query: str, scope: str, repo: str | None, status: dict[str, str] | None = None) -> list[dict]:
+    """Run the memory / code / docs arms in parallel; candidates carry their per-arm rank. An arm that fails is
+    recorded in `status` (layer -> reason), so the answer can say a layer is down instead of looking complete."""
+    status = {} if status is None else status
     mem: Memory = STATE["memory"]
     cands: list[dict] = []
 
     async def mem_arm(bank: str):
         try:
             res = await mem.recall(bank, query, max_tokens=3000)
-        except Exception as e:  # memory layer down -> degrade, never fail the call
+        except Exception as e:  # memory layer down -> degrade, never fail the call, but say so
             log.warning("recall %s failed: %s", bank, e)
+            status[f"memory {bank}"] = f"{type(e).__name__} {str(e)[:60]}".strip()
             return []
         return [{"layer": "memory", "bank": bank, "id": r["id"], "doc": r.get("document_id"), "text": r["text"],
                  "type": r.get("type"), "when": r.get("mentioned_at") or r.get("occurred_start"), "rank": i}
@@ -135,6 +138,7 @@ async def recall_candidates(query: str, scope: str, repo: str | None) -> list[di
             intent, hits = await asyncio.to_thread(cc.rank, query, 15, False, False)
         except Exception as e:
             log.warning("code arm failed: %s", e)
+            status["code"] = f"{type(e).__name__} {str(e)[:60]}".strip()
             return []
         out = []
         async with await aconnect() as conn:
@@ -159,6 +163,7 @@ async def recall_candidates(query: str, scope: str, repo: str | None) -> list[di
             rows = await asyncio.to_thread(run)
         except Exception as e:
             log.warning("docs arm failed: %s", e)
+            status["docs"] = f"{type(e).__name__} {str(e)[:60]}".strip()
             return []
         return [{"layer": "docs", "id": f"{r[0]}:{r[1]}", "text": f"{r[2]} › {r[3]}\n{r[9]}",
                  "display": f"{r[2]} › {r[3]}  ({r[5]}:{r[6]}-{r[7]}) doc_read('{r[0]}:{r[1]}')",
@@ -250,11 +255,17 @@ async def rank_candidates(query: str, cands: list[dict], depth: str = "auto") ->
 async def fused_recall(query: str, scope: str, repo: str | None, token_budget: int, session_id: str | None = None,
                        depth: str = "auto") -> str:
     t0 = time.perf_counter()
-    cands = await recall_candidates(query, scope, repo)
+    status: dict[str, str] = {}
+    cands = await recall_candidates(query, scope, repo, status)
     arms_ms = (time.perf_counter() - t0) * 1000
     layer_counts = {L: sum(1 for c in cands if c["layer"] == L) for L in ("memory", "code", "docs")}
+
+    def layer(L: str) -> str:   # count, plus any arm of that layer that failed (results are then incomplete)
+        down = [f"{k.partition(' ')[2] or L} {v}".strip() for k, v in status.items() if k.partition(" ")[0] == L]
+        return f"{L}={layer_counts[L]}" + (f" (DOWN: {'; '.join(down)})" if down else "")
+    layers = " ".join(layer(L) for L in layer_counts)
     if not cands:
-        return f"recall: nothing found for {query!r} (scope={scope}, repo={repo or '-'})"
+        return f"recall: nothing found for {query!r} (scope={scope}, repo={repo or '-'}; layers {layers})"
     pool, rerank_ms = await rank_candidates(query, cands, depth)
     lines, used = [], 0
     budget_chars = token_budget * 4
@@ -262,9 +273,9 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
         if c["layer"] == "memory":
             when = (c.get("when") or "")[:10]
             flag = {"provisional": " provisional", "superseded": " SUPERSEDED"}.get(c["status"], "")
-            line = f"- [mem {c['bank']} {c.get('type') or ''} {when}{flag} id:{c['id'][:12]}] {_short(c['text'], 400)}"
+            line = f"- [mem {c['bank']} {c.get('type') or ''} {when}{flag} {c['score']:.2f} id:{c['id'][:12]}] {_short(c['text'], 400)}"
         else:
-            line = f"- [{c['layer']}] {c['display']}"
+            line = f"- [{c['layer']} {c['score']:.2f}] {c['display']}"
             if c["layer"] == "docs":
                 # show the passage that matches the query (often the answer), not the section's first lines
                 body = best_passage(c["text"], query, 300).partition("\n")[2] or c.get("lead", "")
@@ -276,7 +287,6 @@ async def fused_recall(query: str, scope: str, repo: str | None, token_budget: i
         used += len(line)
     ms = (time.perf_counter() - t0) * 1000
     await log_activation("recall", session_id, repo, query, pool[: len(lines)], ms)
-    layers = " ".join(f"{k}={v}" for k, v in layer_counts.items())
     return (f"recall scope={scope} repo={repo or '-'} depth={recall_cfg(depth)['preset']} "
             f"({ms:.0f} ms: arms {arms_ms:.0f}, rerank {rerank_ms:.0f} on {len(pool)}; "
             f"{len(lines)}/{len(cands)} items; layers {layers})\n" + "\n".join(lines))
@@ -296,11 +306,28 @@ async def log_activation(tool: str, session_id: str | None, repo: str | None, qu
 # ---------------------------------------------------------------------------- MCP server
 @asynccontextmanager
 async def lifespan(_server):
+    from .jobs import reconcile
+    from .migrate import migrate
     from .worker import run_forever
+    try:
+        applied = await asyncio.to_thread(migrate, False)
+        if applied:
+            log.info("migrations applied: %s", applied)
+    except Exception as e:
+        log.warning("migrations failed: %s", e)
     STATE["models"] = Models()
     STATE["memory"] = Memory()
     stop = asyncio.Event()
     task = asyncio.create_task(run_forever(stop))
+
+    async def _reconcile():
+        try:
+            res = await asyncio.to_thread(reconcile)
+            if res["interrupted"] or res["refreshed"]:
+                log.info("reconciler: %s", res)
+        except Exception as e:
+            log.warning("reconciler failed: %s", e)
+    STATE["reconcile"] = asyncio.create_task(_reconcile())
     try:
         yield {}
     finally:
@@ -399,7 +426,38 @@ async def code_context(query_or_symbol: str, repo: str | None = None, token_budg
         cc = code_ctx(repo)
     except ValueError as e:
         return str(e)
-    return await asyncio.to_thread(cc.query, query_or_symbol, max(800, min(token_budget, 8000)) * 4)
+    bound, seen = await _evidence_bundle(query_or_symbol)
+    text = await asyncio.to_thread(cc.query, query_or_symbol, max(800, min(token_budget, 8000)) * 4, 8, seen)
+    if bound and seen["new"]:
+        async with await aconnect() as conn:
+            for evid, n in seen["new"].items():
+                await conn.execute(
+                    "INSERT INTO brain.served_evidence (session_id, agent_id, evidence_id, lines) VALUES (%s,%s,%s,%s) "
+                    "ON CONFLICT (session_id, agent_id, evidence_id) DO UPDATE SET lines=GREATEST(served_evidence.lines, "
+                    "EXCLUDED.lines), ts=now()", (*bound, evid, n))
+    return text
+
+
+BUNDLE_WINDOW = "10 minutes"   # only recent serves count: Claude Code may clear old tool results without a hook
+
+
+async def _evidence_bundle(query: str) -> tuple[tuple[str, str] | None, dict | None]:
+    """((session, agent), {"old": recently served bodies, "new": {}}) for a call its PreToolUse hook bound to a
+    conversation context; (None, None) otherwise (scripts, evals, a hook that didn't run): then everything is sent."""
+    from .taint import content_sha
+    try:
+        async with await aconnect() as conn:
+            cur = await conn.execute("SELECT session_id, agent_id FROM brain.call_bindings WHERE sha=%s "
+                                     "AND ts > now() - interval '2 minutes'", (content_sha(query),))
+            bound = await cur.fetchone()
+            if not bound:
+                return None, None
+            cur = await conn.execute("SELECT evidence_id, lines FROM brain.served_evidence WHERE session_id=%s AND agent_id=%s "
+                                     f"AND ts > now() - interval '{BUNDLE_WINDOW}'", bound)
+            return (bound[0], bound[1]), {"old": dict(await cur.fetchall()), "new": {}}
+    except Exception as e:
+        log.debug("evidence bundle: %s", e)
+        return None, None
 
 
 @mcp.tool(structured_output=False)
@@ -491,8 +549,8 @@ async def ensure_repo(cwd: str | None) -> tuple[str | None, str | None]:
         cur = await conn.execute("SELECT head_commit, root FROM code.repos WHERE slug=%s", (slug,))
         row = await cur.fetchone()
     if row and head and row[0] != head and Path(row[1]).resolve() == Path(root).resolve() and (slug not in BOOTSTRAPS or BOOTSTRAPS[slug].done()):
-        from .code.indexer import index_repo
-        BOOTSTRAPS[slug] = asyncio.create_task(asyncio.to_thread(index_repo, Path(row[1]), slug, None, False))
+        from .jobs import refresh_repo
+        BOOTSTRAPS[slug] = asyncio.create_task(asyncio.to_thread(refresh_repo, Path(row[1]), slug))
         return slug, f"brain: `{slug}` moved to {head[:8]} since the last index; reindexing changed files in the background."
     return slug, None
 
@@ -569,6 +627,8 @@ async def hook_session_start(data: dict) -> Response:
     if note:
         parts.append(note)
     async with await aconnect() as conn:
+        if sid:   # a new conversation context (startup, resume, /clear, compact): nothing has been shown in it yet
+            await conn.execute("DELETE FROM brain.served_evidence WHERE session_id=%s", (sid,))
         if source in ("compact", "resume", "clear"):
             cur = await conn.execute(
                 "SELECT text, ts FROM brain.session_state WHERE (session_id=%s OR repo=%s) ORDER BY ts DESC LIMIT 1",
@@ -595,6 +655,10 @@ async def hook_pre_compact(data: dict) -> Response:
     """Save a deterministic working-state snapshot, and return compaction instructions (plain text)."""
     cwd = data.get("cwd")
     repo = await repo_for_path(cwd)
+    if data.get("session_id"):
+        async with await aconnect() as conn:
+            await conn.execute("DELETE FROM brain.guardrail_hits WHERE session_id=%s", (data["session_id"],))
+            await conn.execute("DELETE FROM brain.served_evidence WHERE session_id=%s", (data["session_id"],))
     st = await asyncio.to_thread(extract_state, data.get("transcript_path", ""), cwd)
     if st:
         text = render_state(st, "## brain: working state saved before compaction")
@@ -610,6 +674,7 @@ async def hook_pre_compact(data: dict) -> Response:
 
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
+QUIET_AFTER = 3   # a guardrail memory shown for this many files in a session goes quiet for the rest of it
 CODE_FILE = re.compile(r"\.(py|pyi|ts|tsx|js|jsx|go|rs|c|cc|cpp|h|hpp|java|kt|rb|swift|cs|scala|sql|sh)$")
 # a rule or decision whose TITLE (first 80 chars of its first line) is about shipping; matching the whole body pulled in long ADRs that
 # merely mention "push" somewhere
@@ -628,9 +693,17 @@ def _safety_note(kind: str, source: str | None, content: str) -> str:
 async def hook_pre_tool(data: dict) -> Response:
     """Warn-only guardrail: constraints touching the file being edited; deploy/destructive context for Bash; and,
     once, the session-start brief for a session that never got it (an app restart that skipped SessionStart)."""
-    from .shellcmd import risky_command, runs_tests
+    from .shellcmd import git_push_needs_asking, git_runs, risky_command, runs_tests
     tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
     cwd, sid = data.get("cwd"), data.get("session_id")
+    if tool == "mcp__brain__code_context" and inp.get("query_or_symbol") and sid:
+        # bind the query to its conversation context (main thread or subagent) for the session evidence bundle
+        from .taint import content_sha
+        async with await aconnect() as conn:
+            await conn.execute("INSERT INTO brain.call_bindings (sha, session_id, agent_id) VALUES (%s,%s,%s) "
+                               "ON CONFLICT (sha) DO UPDATE SET session_id=EXCLUDED.session_id, agent_id=EXCLUDED.agent_id, ts=now()",
+                               (content_sha(inp["query_or_symbol"]), sid, data.get("agent_id") or ""))
+        return Response(status_code=200)
     if tool.endswith("__retain") and tool.startswith("mcp__brain") and inp.get("content") and data.get("session_id"):
         from .taint import content_sha
         async with await aconnect() as conn:
@@ -645,28 +718,55 @@ async def hook_pre_tool(data: dict) -> Response:
         if tool in EDIT_TOOLS and inp.get("file_path"):
             fp = inp["file_path"]
             base = Path(fp).name
+            # anti-nag: a memory is shown once per file per session, and one shown for QUIET_AFTER files goes quiet
+            # for the session (compaction clears this, since the earlier notes leave the context); memories that went
+            # quiet in earlier sessions rank lower
             cur = await conn.execute(
-                "SELECT kind, left(content, 260), created_at FROM brain.memory_docs WHERE status IN ('approved','provisional') "
-                "AND kind IN ('constraint','decision') AND (repo=%s OR bank='global') AND (content ILIKE %s OR content ILIKE %s) "
-                "ORDER BY created_at DESC LIMIT 4", (repo, f"%{base}%", f"%{fp}%"))
-            for k, c, ts in await cur.fetchall():
-                notes.append(f"[{k} {str(ts)[:10]}] {c}")
+                "SELECT m.document_id, m.kind, left(m.content, 260), m.created_at FROM brain.memory_docs m "
+                "LEFT JOIN brain.guardrail_stats g USING (document_id) "
+                "WHERE m.status IN ('approved','provisional') AND m.kind IN ('constraint','decision') "
+                "AND (m.repo=%s OR m.bank='global') AND (m.content ILIKE %s OR m.content ILIKE %s) "
+                "AND NOT EXISTS (SELECT 1 FROM brain.guardrail_hits h WHERE h.session_id=%s AND h.document_id=m.document_id "
+                "                GROUP BY h.document_id HAVING bool_or(h.path=%s) OR count(*) >= %s) "
+                "ORDER BY coalesce(g.quiet_sessions, 0), m.created_at DESC LIMIT 4",
+                (repo, f"%{base}%", f"%{fp}%", sid or "", fp, QUIET_AFTER))
+            for doc, k, c, ts in await cur.fetchall():
+                quiet = False
+                if sid:
+                    await conn.execute("INSERT INTO brain.guardrail_hits (session_id, document_id, path) VALUES (%s,%s,%s) "
+                                       "ON CONFLICT DO NOTHING", (sid, doc, fp))
+                    cur = await conn.execute("SELECT count(*) FROM brain.guardrail_hits WHERE session_id=%s AND document_id=%s",
+                                             (sid, doc))
+                    quiet = (await cur.fetchone())[0] >= QUIET_AFTER
+                await conn.execute(
+                    "INSERT INTO brain.guardrail_stats (document_id, shown, quiet_sessions, last_shown) VALUES (%s, 1, %s, now()) "
+                    "ON CONFLICT (document_id) DO UPDATE SET shown = guardrail_stats.shown + 1, "
+                    "quiet_sessions = guardrail_stats.quiet_sessions + EXCLUDED.quiet_sessions, last_shown = now()", (doc, int(quiet)))
+                notes.append(f"[{k} {str(ts)[:10]}] {c}" + (f" (shown for {QUIET_AFTER} files this session: quiet from now on)"
+                                                            if quiet else ""))
             if notes:
                 notes.insert(0, f"brain guardrail: recorded constraints/decisions mention {base}:")
-        elif tool == "Bash" and re.search(r"\bgit\b[^|;&]*\bcommit\b", inp.get("command", "")):
+        elif tool == "Bash" and any(sub == "commit" for sub, _ in git_runs(inp.get("command", ""))):
             import subprocess
             from .redact import redact
             diff = (await asyncio.to_thread(subprocess.run, ["git", "-C", cwd or ".", "diff", "--cached", "-U0", "--no-color"],
                                             capture_output=True, text=True)).stdout
-            added = "\n".join(l[1:] for l in diff.splitlines() if l.startswith("+") and not l.startswith("+++"))
-            _, kinds = redact(added)
+            per_file: dict[str, list[str]] = {}
+            cur_file = ""
+            for l in diff.splitlines():
+                if l.startswith("+++ "):
+                    cur_file = l[6:] if l.startswith("+++ b/") else ""
+                elif l.startswith("+"):
+                    per_file.setdefault(cur_file, []).append(l[1:])
+            hits = {f: redact("\n".join(lines))[1] for f, lines in per_file.items()}
+            hits = {f: k for f, k in hits.items() if k}
+            kinds = sorted({k for ks in hits.values() for k in ks})
             if kinds:
-                files = sorted({l[6:] for l in diff.splitlines() if l.startswith("+++ b/")})
+                files = sorted(hits)   # only the files whose added lines matched
                 return JSONResponse({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
                     "permissionDecisionReason": f"brain rulebook: the staged diff contains likely secrets ({', '.join(kinds)}) "
                                                 f"in {', '.join(files[:6])}. Remove them (and rotate if real) before committing."}})
-        elif tool == "Bash" and re.search(r"\bgit\s+push\b", inp.get("command", "")) and re.search(
-                r"(--force|-f\b|--mirror|\b(main|master|release|production|prod)\b)", inp.get("command", "")):
+        elif tool == "Bash" and git_push_needs_asking(inp.get("command", "")):
             return JSONResponse({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
                 "permissionDecisionReason": "brain rulebook: force-push or push to a protected branch. Confirm this is intended."}})
         elif tool == "Bash" and risky_command(inp.get("command", "")):

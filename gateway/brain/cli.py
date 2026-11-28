@@ -159,6 +159,18 @@ def cmd_review(a) -> int:
                     tag = status + (f" taint:{','.join(taint)}" if taint else "") + (" FLAGGED" if flags else "")
                     print(f"{doc}  [{tag}] {bank:22s} {kind:11s} {str(ts)[:16]}  {content.replace(chr(10), ' ')[:140]}")
                 print("\napprove: brain review --approve <id> ... | reject (deletes): brain review --reject <id> ...")
+                from .db import aconnect
+                async with await aconnect() as conn:
+                    cur = await conn.execute(
+                        "SELECT g.document_id, g.quiet_sessions, g.shown, left(m.content, 110) FROM brain.guardrail_stats g "
+                        "JOIN brain.memory_docs m USING (document_id) WHERE g.quiet_sessions >= 2 "
+                        "AND m.status IN ('approved','provisional') ORDER BY g.quiet_sessions DESC LIMIT 10")
+                    noisy = await cur.fetchall()
+                if noisy:
+                    print("\nnoisy guardrails (matched edit after edit by file name; went quiet in several sessions):")
+                    for doc, q, n, content in noisy:
+                        print(f"  {doc}  quiet in {q} sessions, shown {n}x: {content.replace(chr(10), ' ')}")
+                    print("  narrow the wording to the files it governs, or reject it")
         finally:
             await m.close()
     asyncio.run(run())
@@ -258,7 +270,8 @@ def brain_hooks() -> dict:
     return {
         "SessionStart": [{"hooks": [h("session-start", 5)]}],
         "PreCompact": [{"hooks": [h("pre-compact", 8)]}],
-        "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__brain__retain", "hooks": [h("pre-tool", 3)]}],
+        "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__brain__retain|mcp__brain__code_context",
+                        "hooks": [h("pre-tool", 3)]}],
         "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|WebFetch|WebSearch|mcp__.*", "hooks": [h("post-tool", 3)]}],
         # a failed call never reaches PostToolUse: failing test runs (non-zero exit) and output the model still saw
         "PostToolUseFailure": [{"matcher": "Bash|WebFetch|WebSearch|mcp__.*", "hooks": [h("post-tool-failure", 3)]}],
@@ -480,7 +493,8 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("mcp-install")
     s = sub.add_parser("hooks-install"); s.add_argument("--dry-run", action="store_true")
     sub.add_parser("rotate-token", help="new gateway token in secrets.env, MCP entries, hooks; restart; verify")
-    sub.add_parser("backup", help="export the Markdown mirror (git) + pg_dump (14 dailies)")
+    s = sub.add_parser("backup", help="export the Markdown mirror (git) + pg_dump (14 dailies)")
+    s.add_argument("--restore-test", action="store_true", help="restore the newest dump into a scratch database and compare")
     sub.add_parser("nightly", help="reindex, prune, auto-promote, mirror, backup")
     s = sub.add_parser("eval", help="run evals: code (real code_context pipeline on the code set)")
     s.add_argument("suite", nargs="?", default="code", choices=["code"])
@@ -521,6 +535,13 @@ def main(argv: list[str] | None = None) -> int:
         rebuild()
         return 0
     if a.cmd == "backup":
+        if a.restore_test:
+            from .jobs import lease
+            from .maintenance import restore_test
+            with lease("restore-test", wait_s=600, who="cli"):
+                r = restore_test()
+            print(json.dumps(r, indent=1))
+            return 0 if r["ok"] else 1
         from .maintenance import export_mirror, pg_backup
         print(json.dumps({"mirror": export_mirror(), "backup": pg_backup()}, indent=1))
         return 0

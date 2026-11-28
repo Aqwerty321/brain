@@ -172,7 +172,82 @@ def extra_checks() -> list[tuple[str, str, str]]:
     else:
         age_h = (dt.datetime.now().timestamp() - dumps[-1].stat().st_mtime) / 3600
         rows.append(("backup", OK if age_h < 30 else WARN, f"latest {dumps[-1].name} ({age_h:.0f} h old, {len(dumps)} kept)"))
+    rows += _restore_row() + _jobs_row() + _mcp_row()
     return rows
+
+
+def _restore_row() -> list[tuple[str, str, str]]:
+    """The last restore test (nightly, weekly): proof the dumps restore, not only that they exist."""
+    import datetime as dt
+    try:
+        from .db import connect
+        with connect() as conn:
+            row = conn.execute("SELECT v, updated_at FROM brain.kv WHERE k='restore_test'").fetchone()
+    except Exception as e:
+        return [("restore", WARN, f"cannot read: {e}")]
+    if not row:
+        return [("restore", WARN, "never tested (brain backup --restore-test)")]
+    v, at = row
+    age_d = (dt.datetime.now(dt.timezone.utc) - at).total_seconds() / 86400
+    status = FAIL if not v.get("ok") else OK if age_d < 8 else WARN
+    return [("restore", status, f"{v.get('dump')} restored {age_d:.0f} d ago in {v.get('seconds')} s: "
+             + ("ok" if v.get("ok") else f"FAILED {v.get('error', '')}")[:160])]
+
+
+def _jobs_row() -> list[tuple[str, str, str]]:
+    """Heavy-job lease holder, memory pressure, and runs that did not end ok in the last week."""
+    try:
+        from .db import connect
+        from .jobs import CRITICAL, LEVELS, LOCK, pressure_level
+        with connect() as conn:
+            run = conn.execute("SELECT job, who, started_at FROM brain.jobs WHERE finished_at IS NULL ORDER BY id DESC LIMIT 1").fetchone()
+            held = conn.execute("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted AND classid=%s AND objid=%s",
+                                (LOCK >> 32, LOCK & 0xFFFFFFFF)).fetchone()[0]
+            night = conn.execute("SELECT outcome, started_at FROM brain.jobs WHERE job='nightly' AND finished_at IS NOT NULL "
+                                 "ORDER BY id DESC LIMIT 1").fetchone()
+            bad = conn.execute("SELECT job, outcome FROM brain.jobs WHERE finished_at > now() - interval '7 days' AND outcome <> 'ok' "
+                               "ORDER BY id DESC LIMIT 3").fetchall()
+        lvl = pressure_level()
+        note = (f"running {run[0]} ({run[1]}) since {run[2]:%H:%M}" if run else "lease held (a job is starting)" if held else "idle")
+        note += f"; memory pressure {LEVELS.get(lvl, lvl)}"
+        if night:
+            note += f"; last nightly {night[0][:40]} ({night[1]:%m-%d %H:%M})"
+        if bad:
+            note += "; not ok this week: " + ", ".join(f"{j} {o[:40]}" for j, o in bad)
+        return [("jobs", OK if lvl < CRITICAL and not bad else WARN, note)]
+    except Exception as e:
+        return [("jobs", WARN, f"cannot read: {e}")]
+
+
+def _mcp_row() -> list[tuple[str, str, str]]:
+    """Every `brain` MCP entry (user scope and per-project local scope) points at the gateway with the current
+    token, and every brain tool a hook matcher names is one the gateway serves (a renamed tool or server would
+    silently stop the taint binding)."""
+    import asyncio
+    try:
+        from .db import secrets
+        from .mcp_client import alist_tools
+        tok = secrets().get("BRAIN_TOKEN", "")
+        cj = json.loads((HOME / ".claude.json").read_text())
+        entries = [("user", (cj.get("mcpServers") or {}).get("brain"))] + [
+            (f"local:{Path(p).name}", (pc.get("mcpServers") or {}).get("brain")) for p, pc in (cj.get("projects") or {}).items()]
+        entries = [(scope, e) for scope, e in entries if e]
+        bad = [scope for scope, e in entries
+               if "127.0.0.1:7777" not in e.get("url", "") or (tok and tok not in json.dumps(e.get("headers") or {}))]
+        st = json.loads((HOME / ".claude/settings.json").read_text())
+        named = {t.split("__", 2)[2] for entries_ in st.get("hooks", {}).values() for e in entries_
+                 for t in (e.get("matcher") or "").split("|") if t.startswith("mcp__brain__") and "*" not in t}
+        served = set(asyncio.run(alist_tools()))
+        unknown = sorted(named - served)
+        ok = bool(entries) and not bad and not unknown
+        note = f"{len(entries)} entries ({', '.join(s for s, _ in entries)}), gateway serves {len(served)} tools"
+        if bad:
+            note += f"; WRONG URL OR STALE TOKEN in {bad} (brain rotate-token)"
+        if unknown:
+            note += f"; hook matchers name tools the gateway lacks: {unknown}"
+        return [("mcp", OK if ok else FAIL, note)]
+    except Exception as e:
+        return [("mcp", WARN, f"cannot check: {e}")]
 
 
 def run(verbose: bool = True) -> int:

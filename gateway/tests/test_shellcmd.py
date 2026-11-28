@@ -99,3 +99,19 @@ def test_a_test_run_is_judged_by_what_the_command_runs():
                 "echo pytest", "cat pytest.ini", "python -c 'import pytest'", "npm install", "git log --grep=pytest"]
     assert [c for c in runs if not runs_tests(c)] == []
     assert [c for c in not_runs if runs_tests(c)] == []
+
+
+def test_git_invocations_are_judged_by_what_runs():
+    from brain.shellcmd import git_push_needs_asking, git_runs
+    assert git_runs('git -C "/a b" commit -m "fix"') == [("commit", ["-m", "_q_"])]
+    assert [s for s, _ in git_runs("cd repo && git add -A && git commit -q -F - <<'EOF'\nmsg\nEOF")] == ["add", "commit"]
+    assert git_runs("bash -c 'git commit -am wip'") == [("commit", ["-am", "wip"])]
+    # data, quotes and comments are not invocations (this is what blocked a test-file heredoc that mentioned a commit)
+    assert git_runs("cat > t.py <<'EOF'\nrun(['git', 'commit', '-m', 'x'])\nEOF") == []
+    assert git_runs("echo 'then git commit it'") == [] and git_runs("ls  # git commit later") == []
+    asks = ["git push --force origin feat", "git push -f", "git push origin main", "git push origin HEAD:master",
+            "git push --force-with-lease", "git push origin +feat", "git -C repo push origin release"]
+    fine = ["git push origin brain/main-fix", "git push -u origin feature/x", "git push", "echo git push --force",
+            "git log origin/main..HEAD", "grep -n 'git push origin main' notes.md"]
+    assert [c for c in asks if not git_push_needs_asking(c)] == []
+    assert [c for c in fine if git_push_needs_asking(c)] == []

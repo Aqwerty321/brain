@@ -74,3 +74,22 @@ def test_a_failing_remote_fetch_still_taints(sid):
 def test_a_failing_command_that_is_not_a_test_run_records_nothing(sid):
     _fail(sid, f"git push origin brain/main  # {sid}", error="Exit code 1\nerror: failed to push some refs")
     assert _rows(sid) == ([], [], [])
+
+
+def test_the_commit_gate_names_only_the_files_with_secrets(tmp_path):
+    import json
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "clean.py").write_text("handle = ctx.set(value)\n")
+    (tmp_path / "leaky.py").write_text("API" + "_KEY = '" + "q7" * 10 + "'\n")   # built at runtime: this file stays clean
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    commit = " ".join(["git", "commit", "-m", "'add files'"])
+    r = asyncio.run(server.hook_pre_tool({"session_id": "pytest-gate", "cwd": str(tmp_path), "tool_name": "Bash",
+                                          "tool_input": {"command": commit}}))
+    out = json.loads(r.body)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny"
+    assert "leaky.py" in out["permissionDecisionReason"] and "clean.py" not in out["permissionDecisionReason"]
+    # the same words as heredoc data are not a commit: no diff scan, no deny
+    data = asyncio.run(server.hook_pre_tool({"session_id": "pytest-gate", "cwd": str(tmp_path), "tool_name": "Bash",
+                                             "tool_input": {"command": f"cat > notes.txt <<'EOF'\n{commit}\nEOF"}}))
+    assert b"deny" not in data.body

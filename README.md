@@ -37,8 +37,8 @@ Measured (EVAL.md):
 
 | Tool | Use |
 |---|---|
-| `code_context(query_or_symbol)` | Exact navigation. Takes a symbol (`Class.method`), "what calls X", "what breaks if I change X" / "tests for X", "outline of <file>", "subclasses of X", a stack trace or `file:line`, or a plain question. Returns verified spans (`ev:` evidence id; `fresh`/`stale`/`moved` checked against disk). |
-| `recall(query, scope, token_budget, depth)` | Memory + code + docs in parallel, RRF-fused, reranked **once** by the cross-encoder on each candidate's best-matching passage. `depth`: fast / balanced / deep (8 / 16 / 40 candidates). Provisional memories rank slightly lower; repo items slightly higher. Docs hits show the matching sentence. |
+| `code_context(query_or_symbol)` | Exact navigation. Takes a symbol (`Class.method`), "what calls X", "what breaks if I change X" / "tests for X", "outline of <file>", "subclasses of X", "largest / most-called functions [under <path>]", a stack trace or `file:line`, or a plain question. Returns verified spans (`ev:` evidence id; `fresh`/`stale`/`moved` checked against disk) and, for search hits, which arms found each (`why`). **Evidence bundle:** a body already shown in the same conversation context (main thread or one subagent, told apart by the PreToolUse hook's `agent_id`) within 10 minutes comes back as a reference with its exact lines; compaction and session start reset it. |
+| `recall(query, scope, token_budget, depth)` | Memory + code + docs in parallel, RRF-fused, reranked **once** by the cross-encoder on each candidate's best-matching passage. `depth`: fast / balanced / deep (8 / 16 / 40 candidates). Provisional memories rank slightly lower; repo items slightly higher. Docs hits show the matching sentence. Every hit shows its final score; the header counts each layer and says `DOWN` (with the reason) when a layer failed, so missing memories never look like an empty answer. |
 | `retain(content, kind, scope)` | Store a fact / decision / preference / observation / constraint. Secrets are redacted or refused; stored as *provisional*. |
 | `reflect(question, scope)` | Synthesised answer over memories (local LLM). |
 | `doc_tree(doc)` / `doc_read('<doc>:<node>')` | Walk a document's section tree, read a section. |
@@ -51,8 +51,8 @@ Scope: inside a repo registered with `brain add-repo`, a local-scope MCP entry s
 | Hook | What it does |
 |---|---|
 | SessionStart | Unknown git repo: bootstraps it in the background (index, docs, profile, backfills). Known repo: injects the last working-state snapshot (after compaction/resume: the exact one), index status + repo commands, and an index of the repo's rules (lead of each) and ADR decisions. |
-| PreCompact | Saves a deterministic working-state snapshot from the transcript (requests, plan + statuses, files edited/read, failing commands). Returns compaction instructions that preserve them. |
-| PreToolUse | **First Edit/Bash of a session that never got the SessionStart brief** (the desktop app can restart a session under a new id without running SessionStart): delivers the brief once. **Edits:** warns with recorded constraints/decisions that mention the file. **Bash:** commands that would delete, publish, deploy, migrate or rewrite shared history (force-push, publish, deploy, migrations, `rm -rf` outside temp, …) get deploy-safety context: the repo's rules and decisions, deploy-related first, plus failing test runs from the last 12 h (once an hour per session). A command is judged by what it runs (`brain/shellcmd.py`): words in heredoc data, quoted arguments or read-only viewers (`grep deploy`, `echo …`) don't count. `git commit` with secrets in the staged diff is denied; pushes to protected branches ask. **retain:** binds the content hash to the session (taint). |
+| PreCompact | Saves a deterministic working-state snapshot from the transcript (requests, plan + statuses, files edited/read, failing commands). Returns compaction instructions that preserve them. Clears the session's guardrail and evidence-bundle state, since the earlier notes and bodies leave the context. |
+| PreToolUse | **First Edit/Bash of a session that never got the SessionStart brief** (the desktop app can restart a session under a new id without running SessionStart): delivers the brief once. **Edits:** warns with recorded constraints/decisions that mention the file, once per file per session; a memory shown for 3 files goes quiet for the session, and memories that keep going quiet rank lower (`brain review` lists them). **Bash:** commands that would delete, publish, deploy, migrate or rewrite shared history (force-push, publish, deploy, migrations, `rm -rf` outside temp, …) get deploy-safety context: the repo's rules and decisions, deploy-related first, plus failing test runs from the last 12 h (once an hour per session). A command is judged by what it runs (`brain/shellcmd.py`): words in heredoc data, quoted arguments or read-only viewers (`grep deploy`, `echo …`) don't count. `git commit` with secrets in the staged diff is denied; pushes to protected branches ask. **retain:** binds the content hash to the session (taint). |
 | PostToolUse | Records which spans were read/edited (feeds Hebbian learning), test runs, failing test runs (a runner's own summary line, e.g. `pytest | tail` whose exit status the pipe hid), and untrusted reads (web, external MCP, remote fetches; the browser pane only off-loopback), which quarantine that session's retains. Every memory derived from a session also scans its transcript (`taint.transcript_taint`: its subagents, and an earlier session whose history a restart copied in), which catches reads the hooks missed; a retain no hook tied to a session is quarantined too. |
 | PostToolUseFailure | A call that failed, which PostToolUse never sees: for Bash, every command that exited non-zero. A failing test run counts as a test run for the verification gate and lands in `code.failures`; output the model still saw (a failing `curl`) taints the session, even when the call was interrupted. A command counts as a test run by what it executes (`shellcmd.runs_tests`): `git commit -m "fix pytest"`, `pip install pytest` and comments don't. |
 | Stop | Verification gate: code edited in a registered repo after the last test run blocks the stop once, asking for the affected tests or an explicit "not run". |
@@ -61,7 +61,9 @@ Scope: inside a repo registered with `brain add-repo`, a local-scope MCP entry s
 ## Operate
 
 ```
-brain doctor          services, 127.0.0.1-only binds, physical-footprint RAM vs budget, external-connection check
+brain doctor          services, 127.0.0.1-only binds, physical-footprint RAM vs budget, external-connection check, hooks,
+                      index staleness, governance queue, backup age + last restore test, heavy-job lease + memory
+                      pressure, every `brain` MCP entry's URL/token and the hook matchers' tools vs what the gateway serves
 brain status          + repos, vectors, memory governance counts
 brain add-repo PATH   index code (SCIP) + docs (+ vectors once models are locked), create the bank, register MCP (local scope)
 brain reindex SLUG    incremental (unchanged files untouched; history kept via valid_to)
@@ -69,16 +71,24 @@ brain bootstrap [PATH] index + profile + backfill a repo (ADR decisions, rule se
 brain review          list provisional/quarantined memories; --approve ID… / --reject ID… (reject = delete);
                       --retaint re-checks session memories (provisional and quarantined) against their transcripts
 brain eval            code eval on the real pipeline (EVAL.md has the history)
-brain backup          Markdown mirror commit + pg_dump (14 dailies)
-brain nightly         reindex code + docs, queue ADRs new or edited since the last run as decisions, prune decayed Hebbian
+brain backup          Markdown mirror commit + pg_dump (14 dailies); --restore-test restores the newest dump into a scratch
+                      database and compares row counts with the live one (the nightly job does it weekly)
+brain nightly         under the heavy-job lease: reindex code + docs + missing vectors, queue ADRs new or edited since the last run
+                      as decisions; then prune decayed Hebbian
                       links, re-check session memories' taint (tighten only), then auto-promote
-                      provisional > 7 days, mirror, backup (LaunchAgent 03:30)
+                      provisional > 7 days, mirror, backup, weekly restore test (LaunchAgent 03:30)
 brain lock-models     write the model choice to models.json + hindsight.env + oMLX settings; restarts oMLX and Hindsight
 brain rotate-token    new gateway token in secrets.env, the MCP entries (user + per-repo) and hooks; restarts the gateway; proves the old token gets 403.
                       Hooks switch at once; sessions already running lose brain's tools until they restart or resume (it lists them)
 scripts/offline-proof.sh   with Wi-Fi OFF: restart everything offline, exercise every layer, fail on any non-loopback socket
 scripts/reboot-check.sh    after a reboot: every service came back by itself, doctor, live recall
 ```
+
+Heavy jobs (bootstrap, the session-start refresh when HEAD moved, nightly, restore test) hold one lease, a Postgres advisory
+lock that a crashed holder releases, and never start under *critical* memory pressure; LLM extraction events wait the same
+way. ("Warning" is this Mac's steady state with the models resident, so gating on "normal" would stall the nightly job.)
+On start the gateway applies pending migrations and reconciles: runs a restart cut short are marked interrupted, and their
+repos, plus any repo with chunks missing vectors, are refreshed.
 
 Services are LaunchAgents (`launchd/*.plist`, installed by `scripts/install-launchd.sh`). Logs go to `~/Library/Logs/brain/`. Postgres runs via `brew services` (postgresql@18).
 

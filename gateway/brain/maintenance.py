@@ -89,6 +89,56 @@ def pg_backup() -> dict:
     return {"backup": str(dest), "bytes": dest.stat().st_size, "kept": min(len(dumps), KEEP_DAILIES)}
 
 
+RESTORE_DB = "brain_restore_check"   # scratch database owned by the restore test; nothing else uses this name
+RESTORE_TABLES = ("brain.memory_docs", "brain.events", "code.repos", "code.symbols", "code.chunks", "docs.documents")
+
+
+def restore_test() -> dict:
+    """Restore the newest pg_dump into a scratch database and compare row counts with the live database: proof that
+    the backups restore, not only that they exist. The scratch database is dropped afterwards; the result is kept in
+    brain.kv (`restore_test`) for `brain doctor`."""
+    import time
+    dumps = sorted(BACKUPS.glob("brain-*.dump"))
+    if not dumps:
+        raise RuntimeError("no pg_dump to restore (brain backup)")
+    dump, t0 = dumps[-1], time.time()
+
+    def pg(tool: str, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run([str(PG_BIN / tool), *args], capture_output=True, text=True)
+
+    def counts(db: str) -> dict[str, int]:
+        sql = " UNION ALL ".join(f"SELECT '{t}', count(*) FROM {t}" for t in RESTORE_TABLES)
+        out = pg("psql", "-d", db, "-At", "-F", "\t", "-c", sql)
+        if out.returncode != 0:
+            raise RuntimeError(f"psql {db}: {out.stderr.strip()[-300:]}")
+        return {t: int(n) for t, n in (line.split("\t") for line in out.stdout.splitlines())}
+
+    res: dict = {"dump": dump.name, "ok": False}
+    pg("dropdb", "--if-exists", RESTORE_DB)
+    made = pg("createdb", RESTORE_DB)
+    if made.returncode != 0:
+        raise RuntimeError(f"createdb: {made.stderr.strip()[-300:]}")
+    try:
+        r = pg("pg_restore", "--no-owner", "--no-privileges", "-d", RESTORE_DB, str(dump))
+        errors = [line for line in r.stderr.splitlines() if "error" in line.lower()]
+        restored, live = counts(RESTORE_DB), counts("brain")
+        # the dump is up to a day older than the live database: every table must come back, at a plausible size
+        short = {t: (restored.get(t, 0), live[t]) for t in RESTORE_TABLES
+                 if live[t] and not 0.5 * live[t] <= restored.get(t, 0) <= 1.5 * live[t]}
+        res.update(restored=restored, live=live, ok=not errors and not short)
+        if errors or short:
+            res["error"] = "; ".join(errors[:3]) or f"row counts off: {short}"
+    except Exception as e:
+        res["error"] = str(e)[:300]
+    finally:
+        pg("dropdb", "--if-exists", RESTORE_DB)
+        res["seconds"] = round(time.time() - t0)
+        with connect() as conn:
+            conn.execute("INSERT INTO brain.kv (k, v) VALUES ('restore_test', %s::jsonb) ON CONFLICT (k) DO UPDATE "
+                         "SET v=EXCLUDED.v, updated_at=now()", (json.dumps(res),))
+    return res
+
+
 def nightly() -> dict:
     """Reindex registered repos (incremental), prune decayed Hebbian edges, auto-promote old provisional
     memories (config: config/brain.json auto_promote_days, default 7; null disables), mirror, backup."""
@@ -100,24 +150,28 @@ def nightly() -> dict:
     out: dict = {"reindexed": [], "pruned": 0}
     with connect() as conn:
         repos = conn.execute("SELECT slug, root FROM code.repos WHERE NOT slug LIKE 'eval-%%'").fetchall()
-    for slug, root in repos:
-        if not Path(root).is_dir():
-            continue
-        try:
-            rep = index_repo(Path(root), slug=slug, verbose=False)
-            index_repo_docs(Path(root), slug)
-            from .bootstrap import sync_adr_decisions
-            adr = sync_adr_decisions(slug, Path(root))   # ADRs written or edited since the last run -> decision memories
-            if adr["new"] or adr["changed"]:
-                out.setdefault("adr_synced", {})[slug] = adr
-            if rep.files_changed:
-                from .models import cfg as mcfg
-                if mcfg().get("locked"):
-                    from .code.embed import embed_repo
-                    embed_repo(slug, verbose=False)
-            out["reindexed"].append({slug: rep.files_changed})
-        except Exception as e:
-            out.setdefault("errors", []).append(f"{slug}: {e}")
+    from .jobs import Busy, lease
+    try:   # one heavy job at a time, under normal memory pressure (waits for a running bootstrap or refresh)
+        with lease("nightly", wait_s=1800, pressure_wait_s=1800, who="nightly"):
+            for slug, root in repos:
+                if not Path(root).is_dir():
+                    continue
+                try:
+                    rep = index_repo(Path(root), slug=slug, verbose=False)
+                    index_repo_docs(Path(root), slug)
+                    from .bootstrap import sync_adr_decisions
+                    adr = sync_adr_decisions(slug, Path(root))   # ADRs written or edited since the last run -> decision memories
+                    if adr["new"] or adr["changed"]:
+                        out.setdefault("adr_synced", {})[slug] = adr
+                    from .models import cfg as mcfg
+                    if mcfg().get("locked"):   # incremental: only chunks still missing a vector
+                        from .code.embed import embed_repo
+                        embed_repo(slug, verbose=False)
+                    out["reindexed"].append({slug: rep.files_changed})
+                except Exception as e:
+                    out.setdefault("errors", []).append(f"{slug}: {e}")
+    except Busy as e:
+        out.setdefault("errors", []).append(f"reindex skipped: {e}")
     # re-check session-derived memories against their transcripts before any of them can auto-promote: a read
     # the live hooks missed must quarantine the memory, not let it become approved unseen
     recheck_ok = True
@@ -140,8 +194,20 @@ def nightly() -> dict:
         out["session_kv_pruned"] = conn.execute(
             "DELETE FROM brain.kv WHERE (k LIKE 'browser.%%' OR k LIKE 'brief.%%' OR k LIKE 'dsafety.%%') "
             "AND updated_at < now() - interval '7 days'").rowcount
+        # per-context bookkeeping of the evidence bundle and the guardrail anti-nag
+        out["session_rows_pruned"] = sum(conn.execute(f"DELETE FROM {t} WHERE ts < now() - interval '{age}'").rowcount for t, age in (
+            ("brain.call_bindings", "1 day"), ("brain.served_evidence", "1 day"), ("brain.guardrail_hits", "7 days")))
     out["mirror"] = export_mirror()
     out["backup"] = pg_backup()
+    with connect() as conn:   # weekly: prove the newest dump restores
+        last = conn.execute("SELECT updated_at > now() - interval '7 days' FROM brain.kv WHERE k='restore_test'").fetchone()
+    if not (last and last[0]):
+        try:
+            with lease("restore-test", wait_s=600, pressure_wait_s=1800, who="nightly"):
+                r = restore_test()
+            out["restore_test"] = {k: r[k] for k in ("dump", "ok", "seconds")} | ({"error": r["error"]} if "error" in r else {})
+        except Exception as e:
+            out.setdefault("errors", []).append(f"restore test: {e}")
     return out
 
 

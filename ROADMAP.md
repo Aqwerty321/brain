@@ -17,9 +17,9 @@ Owner: Claude (brain's user). Ordered by expected value for long-running work in
 - ☐ Real-usage eval: replay `brain.activations` + `brain.evidence_use` (what I actually opened/edited after each retrieval) as ground truth. Replaces the synthetic set over time.
 - ☐ Superseded memories: label selected/superseded (CRE pattern) + supersession proposals on retain; LongMemEval knowledge-update accuracy as the metric.
 - ☐ Query alias map for code (cfg↔config, ctx↔context, msg↔message, req/resp, err, impl, init, auth, db, idx, …), measured.
-- ☐ Impact intent: "impact of changing X" → bounded transitive callers + co-changed files + tests to run (minimal pytest node ids).
-- ☐ Templates over the code graph (CRE "prevalidated SQL" idea): subclasses of X, symbols in file, changed since <rev>, largest/most-called functions. No free-form SQL.
-- ☐ Layer status + per-hit contribution trace in every answer (partly done: `why`).
+- ☑ Impact intent: "what breaks if I change X" → direct + ≤3-hop dependents, git co-changed files, the tests exercising it as pytest node ids and a run line (verified 2026-11-28 on `transcript_taint`: 4 direct, 11 transitive, 10 tests).
+- ☑ Templates over the code graph (CRE "prevalidated SQL" idea): outline of <file>, subclasses of X, changed since <rev>, and (2026-11-28) hotspots: largest / most-called functions or classes, optionally under a path. No free-form SQL.
+- ☑ Layer status + per-hit contribution trace (2026-11-28): `code_context` search hits carry `why` (arms, consensus, rerank score); `recall` shows every hit's final score and marks a layer `DOWN` with the reason instead of returning a silently partial answer.
 - ☐ Docs eval (~50 q over 3–5 long docs) and LLM node summaries (local model, batched, on demand).
 - ☑ Hook noise (2026-11-23, found in live sessions): the start brief now reaches a session the desktop app restarted under a new id without SessionStart (delivered on its first Edit/Bash); deploy-safety judges a command by what it runs (`brain/shellcmd.py`; `grep deploy`, echo text, heredoc data, temp `rm -rf` no longer fire) and shows rules/decisions only, once an hour per session; failure capture needs a runner's summary line at line start.
 - ☑ Taint gaps (2026-11-24, found in live sessions): a session-end capture of a session that searched the web before brain's hooks existed went in provisional; a session the desktop app restarted under a new id lost the old id's taint (its retains went in provisional); subagent reads and retains no hook tied to a session (scripts) were never judged. Now every session-derived memory also scans the transcript (subagents, copied-history lineage by record uuid, summary tool list when the earlier transcript is gone), unbound retains are quarantined, and the nightly job re-checks (tighten only) before auto-promotion. 10 memories re-quarantined.
@@ -27,15 +27,15 @@ Owner: Claude (brain's user). Ordered by expected value for long-running work in
 - ☑ Failing runs that exit non-zero (2026-11-28): `PostToolUseFailure` subscribed (payload verified against Claude Code 2.1.330's schema and live: a failing pytest in a running session landed in `code.failures` and counted as a test run). Also fixed on the way: a failing test run no longer leaves the verification gate asking for tests that ran; a command counts as a test run by what it executes, not by the word `pytest` in a commit message or comment; failed fetches taint.
 
 ## Later (capabilities)
-- ☐ Job lease + memory-pressure gate (kern.memorystatus_vm_pressure_level normal) for bootstrap/backfill/nightly; reconciler on gateway start (ai-stack idea).
+- ☑ Job lease + memory-pressure gate + reconciler (2026-11-28, `brain/jobs.py`): one heavy job at a time (advisory lock, `brain.jobs` record); bootstrap, the session-start refresh (which now also embeds), nightly and the restore test take it; LLM extraction events wait too. Gate = not *critical*: measured "warning" as this Mac's steady state (swap 3.2/4 GB, brain at 6.7 of 12 GB), so "normal" would stall the nightly job. The gateway applies migrations and reconciles on start (first run: refreshed `brain`, 153 chunks lacked vectors).
 - ☐ gitleaks in the commit gate (fallback: built-in redaction patterns).
-- ☐ doctor: hook matchers vs `claude mcp list` tool names; index staleness (`git rev-list --count SHA..HEAD` + dirty hash); backup age + restore test; review queue size.
-- ☐ Session evidence bundle (CRE `ThreadSession`): reference already-served evidence instead of resending; MUST reset on PreCompact (content leaves context) → conservative: clear on any compaction in the repo.
+- ☑ doctor (2026-11-28): every `brain` MCP entry (user + per-project) checked for URL and current token, hook matchers' brain tools vs the tools the gateway serves, index staleness, backup age, weekly restore test (first run: today's dump restored in 8 s, 6 tables' row counts equal to live), lease holder + memory pressure, review queue.
+- ☑ Session evidence bundle (2026-11-28): a body `code_context` already showed in the same conversation context comes back as a reference (header, signature and exact lines kept). Keyed by session **and** subagent (`agent_id` from the PreToolUse binding), only serves from the last 10 min count (Claude Code 2.1.330 can clear old tool results without a hook), reset on PreCompact and SessionStart. ☐ Measure how often it fires and the tokens saved.
 - ☐ `brain eval` CLI + weekly self-eval job writing EVAL.md rows automatically.
 - ☐ Other languages: scip-typescript / scip-go / scip-clang / rust-analyzer per repo; tree-sitter fallback.
 - ☐ Coverage-based test mapping (pytest-cov contexts) for precise "tests that exercise X" (run in a snapshot, opt-in per repo).
 - ☑ turbovec vs pgvector benchmarked (EVAL.md): pgvector kept. **Trigger:** HNSW index > ~1.5 GB (≈500k chunks @1024d) → turbovec 4-bit first stage + exact Postgres rescoring.
-- ☐ Guardrail anti-nag: MDEMG surface cooldown (3 ignores → quiet for the session), constraint confidence updates.
+- ☑ Guardrail anti-nag (2026-11-28): an edit guardrail shows once per file per session; after 3 files it goes quiet for the session (reset on compaction); `guardrail_stats.quiet_sessions` is the confidence signal: noisy memories rank lower and `brain review` lists them to narrow or reject.
 - ☐ PDF docs via PageIndex flash mode (vendored), for specs/papers.
 
 ## Decided against (with evidence)

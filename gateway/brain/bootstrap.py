@@ -477,12 +477,14 @@ def bootstrap(path: Path, slug: str | None = None, backfill: bool = True, verbos
     from .models import cfg
     root = git_root(path) or path.resolve()
     slug = slug or repo_slug(root)
+    from .jobs import lease
     t0 = time.perf_counter()
-    rep = index_repo(root, slug=slug, verbose=False)
-    docs = index_repo_docs(root, slug)
-    if cfg().get("locked"):
-        from .code.embed import embed_repo
-        embed_repo(slug, verbose=False)
+    with lease(f"bootstrap:{slug}", wait_s=900, who="cli" if verbose else "gateway"):
+        rep = index_repo(root, slug=slug, verbose=False)
+        docs = index_repo_docs(root, slug)
+        if cfg().get("locked"):
+            from .code.embed import embed_repo
+            embed_repo(slug, verbose=False)
     prof = repo_profile(root, discover_files(root, DEFAULT_EXCLUDE))
     plan: list[dict] = [{"source": "backfill:profile", "kind": "fact", "content": render_profile(slug, prof)}]
     if backfill:

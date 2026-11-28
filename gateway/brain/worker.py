@@ -177,6 +177,7 @@ def retain_backfill(item: dict, repo: str | None) -> bool:
     return bool(_aio.run(go()).get("stored"))
 
 
+HEAVY_EVENTS = {"session.ended", "backfill.retain"}
 MAX_ATTEMPTS = {"session.ended": 40, "backfill.retain": 40}  # ~20 min of retries at the 30 s poll (Hindsight may be restarting)
 
 
@@ -184,7 +185,14 @@ def process_events(conn) -> int:
     rows = conn.execute(
         "SELECT id, kind, payload FROM brain.events WHERE status='pending' ORDER BY id LIMIT 200 FOR UPDATE SKIP LOCKED").fetchall()
     done = 0
+    calm: bool | None = None   # LLM extraction (Hindsight) only under normal memory pressure; else the events wait
     for eid, kind, payload in rows:
+        if kind in HEAVY_EVENTS:
+            if calm is None:
+                from .jobs import pressure_ok
+                calm = pressure_ok()
+            if not calm:
+                continue
         try:
             if kind == "memory.retained":
                 link_memory_to_code(conn, payload.get("document_id"))
