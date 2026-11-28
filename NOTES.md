@@ -169,13 +169,35 @@ Source: a subagent read ~30 files via `gh api`, read-only. Its findings were ver
 - **An always-on classifier with agent-editable labels.** It costs RAM, their own numbers show it's unreliable, and its labels can be poisoned.
 - **Writing config into repos; 0.0.0.0 binds; passwords in argv.**
 
-**Queued (ROADMAP):**
-- a job lease plus a memory-pressure gate (`kern.memorystatus_vm_pressure_level`) for heavy jobs;
-- gitleaks for the commit gate;
-- `doctor` checks: hook matchers vs `claude mcp list` tool names, index staleness via `git rev-list --count`, backup age with a restore test, review-queue size.
+**Queued (ROADMAP), done 2026-11-28:**
+- the job lease and memory-pressure gate (`brain/jobs.py`; see "ROADMAP pass" below for the threshold);
+- the `doctor` checks: every `brain` MCP entry's URL and token (read from `~/.claude.json`, faster than `claude mcp list`), hook matchers vs the tools the gateway serves, index staleness, backup age with a weekly restore test, review-queue size.
+- gitleaks still waits for a Homebrew install; the built-in patterns guard commits meanwhile.
 
 ## Latency targets: how they are met (and one deviation)
 
 - **`code_context`:** adaptive rerank. When ≥2 independent arms agree on #1, the reranker is skipped. p50 147 ms, p95 535 ms on the eval mix, with no quality loss (EVAL.md).
 - **`recall`:** one rerank of the MDEMG-gated **top 8** (× 400 chars), not "the top 50" as the prompt says. **Update 2026-11-23:** the quality cost is now measured (EVAL.md "recall quality"): the gate is the bottleneck. Per the prompt ("show me the trade-off table and let me choose"), the user chose **balanced** (gate 16 × 300 chars: p50 409 ms, p95 441 ms, hit@1 0.82) on 2026-11-23; deep stays available per call. Reranking 50 costs ~0.8 s on this Mac with the 0.6B reranker, and 10 already cost ~220 ms. Result: p50 240 ms, p95 267 ms. The quality impact will be measured on the memory and docs evals; if it costs recall, a two-tier mode (fast default, `token_budget`-triggered deep rerank) is the fallback.
 - **Batched rerank scoring** was tried as an oMLX patch and reverted (1.1–1.2×, unstable rankings on bf16; PATCHES.md O1).
+
+## ROADMAP pass (2026-11-28): where the plan met reality
+
+- **Memory-pressure gate = "not critical", not "normal".** This Mac sits at `kern.memorystatus_vm_pressure_level` 2
+  ("warning") in its steady state: every sample on 2026-11-28, swap 3.2 of 4 GB, compressor ~12 GB, while brain's whole
+  stack used 6.7 GB of its 12 GB budget (the rest was the browser and the Claude app). Waiting for "normal" would have
+  stalled the nightly job; a heavy job adds 1-2 GB at most. Critical (4) still blocks.
+- **Coverage map runs in place, not in a snapshot.** stratakinesis is an editable install with a compiled Box2D
+  binding: a copy of the tree would still import the original. The run keeps its data file (`COVERAGE_FILE`) and
+  pytest's cache out of the repo instead.
+- **PDF docs: PageIndex's flash-mode idea, not PageIndex.** Running vendor/pageindex needs litellm, openai, openai-agents,
+  mcp, PyPDF2, pypdfium2 and more; brain needs one parser (pypdfium2) plus its own section tree and local summaries.
+- **scip-clang 0.4.1 emits no enclosing ranges**, so brain brace-matches C/C++ bodies itself (comments and literals
+  skipped) before reading the graph; otherwise every function spans one line and every call is credited to its file.
+- **Claude Code 2.1.330 (desktop) facts this relied on, checked in the binary and live:** plugins installed mid-session
+  and hook changes in settings.json reach running sessions without a restart; PreToolUse input carries `agent_id` only
+  for subagent calls; PostToolUseFailure sends `tool_name, tool_input, tool_use_id, error, is_interrupt`; and tool
+  results can be cleared mid-session ("microcompact") with no hook firing, which is why the evidence bundle only reuses
+  serves from the last 10 minutes.
+- **Eval sets for brain and graphkv were written by a subagent** that read the docs and verified every expected
+  phrase against its source; it found three retrieval defects (escaped docstrings, a 1,500-char docs window, brain's
+  config/skill docs not indexed), fixed the same day (EVAL.md).

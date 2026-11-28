@@ -37,11 +37,11 @@ Measured (EVAL.md):
 
 | Tool | Use |
 |---|---|
-| `code_context(query_or_symbol)` | Exact navigation. Takes a symbol (`Class.method`), "what calls X", "what breaks if I change X" / "tests for X", "outline of <file>", "subclasses of X", "largest / most-called functions [under <path>]", a stack trace or `file:line`, or a plain question. Returns verified spans (`ev:` evidence id; `fresh`/`stale`/`moved` checked against disk) and, for search hits, which arms found each (`why`). **Evidence bundle:** a body already shown in the same conversation context (main thread or one subagent, told apart by the PreToolUse hook's `agent_id`) within 10 minutes comes back as a reference with its exact lines; compaction and session start reset it. |
+| `code_context(query_or_symbol)` | Exact navigation (Python and C/C++). Takes a symbol (`Class.method`), "what calls X", "what breaks if I change X" / "tests for X" (the tests that actually execute it when the repo has a coverage map), "outline of <file>", "subclasses of X", "largest / most-called functions [under <path>]", a stack trace or `file:line`, or a plain question. Returns verified spans (`ev:` evidence id; `fresh`/`stale`/`moved` checked against disk) and, for search hits, which arms found each (`why`). **Evidence bundle:** a body already shown in the same conversation context (main thread or one subagent, told apart by the PreToolUse hook's `agent_id`) within 10 minutes comes back as a reference with its exact lines; compaction and session start reset it. |
 | `recall(query, scope, token_budget, depth)` | Memory + code + docs in parallel, RRF-fused, reranked **once** by the cross-encoder on each candidate's best-matching passage. `depth`: fast / balanced / deep (8 / 16 / 40 candidates). Provisional memories rank slightly lower; repo items slightly higher. Docs hits show the matching sentence. Every hit shows its final score; the header counts each layer and says `DOWN` (with the reason) when a layer failed, so missing memories never look like an empty answer. |
-| `retain(content, kind, scope)` | Store a fact / decision / preference / observation / constraint. Secrets are redacted or refused; stored as *provisional*. |
+| `retain(content, kind, scope)` | Store a fact / decision / preference / observation / constraint. Secrets are redacted or refused; stored as *provisional*. A rule that looks like an earlier one is judged by the local LLM in the background; a replacement opens a supersede proposal (`brain review`, `review()`). |
 | `reflect(question, scope)` | Synthesised answer over memories (local LLM). |
-| `doc_tree(doc)` / `doc_read('<doc>:<node>')` | Walk a document's section tree, read a section. |
+| `doc_tree(doc)` / `doc_read('<doc>:<node>')` | Walk a document's section tree (one-line LLM summaries of long sections, written in the background the first time a tree is asked for), read a section. Markdown and PDF (`brain index-doc`). |
 | `forget(id)` / `review()` | Governance: delete your own retain; list proposals and provisional items. |
 
 Scope: inside a repo registered with `brain add-repo`, a local-scope MCP entry sends `X-Brain-Repo`, so the tools default to `global + repo-<slug>`. Elsewhere, the user-scope entry means `global` only.
@@ -65,12 +65,17 @@ brain doctor          services, 127.0.0.1-only binds, physical-footprint RAM vs 
                       index staleness, governance queue, backup age + last restore test, heavy-job lease + memory
                       pressure, every `brain` MCP entry's URL/token and the hook matchers' tools vs what the gateway serves
 brain status          + repos, vectors, memory governance counts
-brain add-repo PATH   index code (SCIP) + docs (+ vectors once models are locked), create the bank, register MCP (local scope)
+brain add-repo PATH   index code (SCIP: Python via scip-python, C/C++ via scip-clang) + docs (+ vectors once models are locked), create the bank, register MCP (local scope)
 brain reindex SLUG    incremental (unchanged files untouched; history kept via valid_to)
 brain bootstrap [PATH] index + profile + backfill a repo (ADR decisions, rule sections, past sessions); --dry-run
-brain review          list provisional/quarantined memories; --approve ID… / --reject ID… (reject = delete);
+brain review          list provisional/quarantined memories, open supersede proposals and noisy guardrails;
+                      --approve ID… / --reject ID… (reject = delete); --accept-proposal N… / --dismiss-proposal N…;
                       --retaint re-checks session memories (provisional and quarantined) against their transcripts
-brain eval            code eval on the real pipeline (EVAL.md has the history)
+brain eval [SUITE]    code | recall | docs | usage | all on the real pipeline; --record appends dated rows to EVAL.md
+                      (the nightly job runs all of them weekly)
+brain coverage-map S  map tests to the lines they execute (the repo's own tests under pytest-cov); --enable = weekly
+brain index-doc FILE  index a Markdown or PDF spec/paper outside any repo as a global doc (--summarize: summaries now)
+brain docs-summarize  one-line local-LLM summaries for long doc sections (--doc X | --repo R)
 brain backup          Markdown mirror commit + pg_dump (14 dailies); --restore-test restores the newest dump into a scratch
                       database and compares row counts with the live one (the nightly job does it weekly)
 brain nightly         under the heavy-job lease: reindex code + docs + missing vectors, queue ADRs new or edited since the last run

@@ -226,3 +226,62 @@ Fusion: memory (Hindsight) ‖ code (lexical + symbol; no inner rerank, no dense
 - **The p50 ≤ 300 ms target with a top-50 rerank can't be met on this Mac** (master prompt §3: the user chooses). Even fast misses p50 by ~20 ms on this repo; it measured 240 ms on brain's smaller index.
 - **`recall(depth=…)`** overrides the default per call, e.g. deep before a risky change.
 
+## Docs layer (2026-11-28): 41 questions over 5 long stratakinesis docs
+
+`eval/data/docs_eval-stratakinesis.jsonl`: `gen_docs_queries` (local qwen3.5-9b) wrote up to 10 questions per document
+for ADR 0012, ADR 0011, CHANGELOG, OVERHAUL_PLAN and README of the frozen snapshot; ground truth = the section
+(`doc:node`). Scored on `docs.search_nodes`, the docs arm of `recall` (`python -m brain_eval.eval_docs --summaries`).
+
+| Section index | hit@1 | hit@3 | hit@5 | MRR |
+|---|---|---|---|---|
+| title (A) + body (B), english stemming, ts_rank | 0.439 | 0.610 | 0.805 | 0.570 |
+| + one-line LLM summary per long section at weight A (113 of 375 sections) | **0.610** | **0.780** | **0.854** | **0.717** |
+
+**Kept:** summaries join the index (`docs/summarize.py`; on demand from doc_tree, nightly ≤300 sections). **Caveat:**
+the questions and the summaries come from the same model, which flatters the summaries; re-check on independently
+written questions (the recall sets below are a partial check: their docs-answered rows went through the same index).
+
+## code_context: PPR as a pool arm under the reranker (2026-11-28)
+
+The 2026-11-22 ablation ran PPR without the reranker (it raised recall@10 but lowered MRR); the open question was
+whether, under rerank, it widens the pool the reranker picks from. Same 153 queries, real pipeline (dense + rerank on):
+
+| Arms | recall@10 | nDCG@10 | MRR | recall@50 (pool) | handled r@10 |
+|---|---|---|---|---|---|
+| bm25 + symbol + dense (default) | **0.935** | **0.852** | **0.825** | 0.974 | **0.784** |
+| + ppr 0.35 | 0.928 | 0.840 | 0.810 | 0.974 | 0.757 |
+| + ppr 0.2 | 0.928 | 0.844 | 0.815 | 0.974 | 0.757 |
+
+**Verdict:** the pool doesn't grow (recall@50 equal) and graph neighbours displace direct hits: PPR stays off.
+(Latency is omitted: other evals were running on the same GPU.)
+
+## Recall sets for brain and graphkv (2026-11-28), and the fixes they found
+
+`eval/data/recall_brain.jsonl`, `recall_graphkv.jsonl` (26 questions each), written by a subagent from each repo's
+docs and module docstrings, every expected phrase checked against its source; stratakinesis' 27 for comparison.
+Real fused pipeline, balanced preset (gate 16 × 300-char best passage). "Ceiling" = the answer is somewhere in the
+arms' candidates.
+
+| Set · stage | hit@1 | hit@3 | hit@5 | MRR | ceiling |
+|---|---|---|---|---|---|
+| brain · as found | 0.269 | 0.462 | 0.500 | 0.360 | 0.615 |
+| brain · + plain-text docstrings, code bodies to the reranker, 12k-char docs window, config/skills docs indexed | 0.385 | 0.577 | 0.692 | 0.501 | 0.808 |
+| brain · + module docstrings returned (file-level hits were dropped) | **0.462** | **0.654** | **0.808** | **0.588** | **0.923** |
+| graphkv · as found | 0.731 | 0.808 | 0.808 | 0.773 | 0.962 |
+| graphkv · final | 0.769 | 0.846 | 0.846 | 0.812 | 1.000 |
+| stratakinesis · as found | 0.815 | 0.852 | 0.926 | 0.844 | 0.963 |
+| stratakinesis · final | 0.815 | **0.889** | **0.963** | **0.858** | 0.963 |
+
+brain's set was the weak one because brain keeps its reasons in module docstrings and NOTES/README sections longer
+than the old 1.5k window, and its global rules/skills weren't indexed. Remaining brain misses are gate/rank misses
+(answer in the candidates, ranked below 3); `depth='deep'` is the lever for those. graphkv lost one question's top
+spot to a module docstring (MRR −0.02) while every answer is now in the candidates.
+
+## Coverage-based test map (2026-11-28): stratakinesis
+
+`brain coverage-map stratakinesis`: the repo's own `.venv/bin/python -m pytest -q` under pytest-cov test contexts
+(`-m "not perf"`), in place, data file in brain/var. 68 s, exit 0; 1,772 tests left coverage (the rest of the 3,063
+collected ran no measured line in that run, e.g. skipped); 32,560 executed lines in 275 files mapped to the tests that
+ran them. The repo's own `branch = true` setting stores arcs, which the map reads as well as line bits. The working
+tree is unchanged by the run (checked with git status before/after).
+

@@ -159,6 +159,17 @@ async def recall_candidates(query: str, scope: str, repo: str | None, status: di
         out = []
         async with await aconnect() as conn:
             for i, h in enumerate(hits):
+                if h.key.startswith("file:"):
+                    # a file's head chunk (module docstring, imports): brain keeps much of its design rationale there
+                    cur = await conn.execute("SELECT path, start_line, end_line, left(text, 4000) FROM code.chunks WHERE repo=%s "
+                                             "AND symbol_key=%s AND valid_to IS NULL ORDER BY start_line LIMIT 1", (repo, h.key))
+                    row = await cur.fetchone()
+                    if row:
+                        path, s, e, body = row
+                        lead = next((ln.strip(' "#\'') for ln in body.splitlines()[1:] if ln.strip(' "#\'')), "")
+                        out.append({"layer": "code", "id": f"{path}:{s}-{e}", "text": f"{path} (module)\n{body}",
+                                    "display": f"module {path}:{s}-{e}" + (f" — {_short(lead, 120)}" if lead else ""), "rank": i})
+                    continue
                 cur = await conn.execute(
                     "SELECT s.qualname, s.kind, s.path, s.start_line, s.end_line, s.signature, s.doc, "
                     "(SELECT left(c.text, 4000) FROM code.chunks c WHERE c.repo=s.repo AND c.symbol_key=s.key AND c.valid_to IS NULL "

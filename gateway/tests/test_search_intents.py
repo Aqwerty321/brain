@@ -17,6 +17,7 @@ def test_classify_routes():
     assert classify("Where is `Simulation.restore` defined?") == "definition"
     assert classify("TrebuchetRig") == "definition"
     assert classify("what would break if I change `Mesh.star`?") == "impact"
+    assert classify("what breaks if I change `Box2DBackend._create_joint`") == "impact"   # the rulebook's own phrasing
     assert classify("which tests cover PolygonShape") == "impact"
     assert classify('File "strata/shapes/mesh.py", line 215, in star') == "trace"
     assert classify("strata/sim/scene.py:103 raises KeyError") == "trace"

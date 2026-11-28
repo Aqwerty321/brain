@@ -10,7 +10,7 @@ found among the top-k recalled facts (keyword overlap, as in the extraction bake
   recency     rerank, then the newer of two near-equal facts first (score x (1 + beta * date rank)): the candidate
               "selected vs superseded" rule for facts, adopted only if it helps here and doesn't hurt the recall sets
 
-  python -m brain_eval.lme_ku --n 20 [--beta 0.15]
+  python -m brain_eval.lme_ku --n 10 [--beta 0.15]   (user turns only, <= 8k chars per session: see ingest)
 """
 from __future__ import annotations
 
@@ -27,7 +27,8 @@ from brain.models import Models
 from .bakeoff import LME, RESULTS
 from .llm_bakeoff import HS, answer_hit
 
-SESSION_CHARS = 16000
+SESSION_CHARS = 8000
+QUESTION_TIMEOUT_S = 900   # Hindsight extracts per chunk with the local LLM: a question that takes longer is scored as is
 
 
 def _ts(date: str) -> str:
@@ -40,13 +41,15 @@ def ingest(c: httpx.Client, bank: str, q: dict) -> int:
     c.put(f"/v1/default/banks/{bank}", json={"name": bank}).raise_for_status()
     ops = []
     for date, sess in sorted(zip(q["haystack_dates"], q["haystack_sessions"], strict=True), key=lambda x: x[0]):   # oldest first
-        text = "\n".join(f"{t['role']}: {t['content']}" for t in sess)[:SESSION_CHARS]
+        # the user's turns state the facts (and the update); the assistant's long replies are mostly bulk that makes
+        # Hindsight extract dozens of chunks per session. Distractor user turns stay.
+        text = "\n".join(f"user: {t['content']}" for t in sess if t["role"] == "user")[:SESSION_CHARS]
         item = {"content": text, "context": "conversation", "timestamp": _ts(date)}
         r = c.post(f"/v1/default/banks/{bank}/memories", json={"items": [item], "async": True})
         r.raise_for_status()
         ops.append(r.json().get("operation_id"))
     done, t0 = set(), time.time()
-    while len(done) < len(ops) and time.time() - t0 < 1800:
+    while len(done) < len(ops) and time.time() - t0 < QUESTION_TIMEOUT_S:
         for op in ops:
             if op not in done and c.get(f"/v1/default/banks/{bank}/operations/{op}").json().get("status") in (
                     "completed", "failed", "cancelled", "not_found"):
@@ -100,7 +103,7 @@ async def main_async(a) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--n", type=int, default=20)
+    ap.add_argument("--n", type=int, default=10)
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--beta", type=float, default=0.15)
     a = ap.parse_args()

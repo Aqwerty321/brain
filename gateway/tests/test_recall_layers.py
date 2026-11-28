@@ -36,3 +36,17 @@ def test_a_failed_layer_is_reported_and_hits_carry_scores(monkeypatch):
     assert re.search(r"memory=0 \(DOWN: (global|repo-brain) ConnectError hindsight unreachable", header), header
     assert "code=" in header and "DOWN" not in header.split("code=")[1]
     assert all(re.match(r"- \[(code|docs) \d+\.\d\d\]", line) for line in out.splitlines()[1:]), out
+
+
+def test_a_module_docstring_comes_back_as_a_code_hit(monkeypatch):
+    """File-level hits (a module's head chunk: its docstring) used to be dropped by recall's code arm."""
+    monkeypatch.setitem(server.STATE, "memory", _DownMemory())
+    monkeypatch.setitem(server.STATE, "models", _Models())
+    q = "provenance-based memory-poisoning defence for tainted sessions"
+    try:
+        cands = asyncio.run(server.recall_candidates(q, "repo", "brain"))
+    finally:
+        with connect() as c:
+            c.execute("DELETE FROM brain.activations WHERE query=%s", (q,))
+    modules = [c for c in cands if c["layer"] == "code" and c["display"].startswith("module ")]
+    assert any("gateway/brain/taint.py" in c["display"] for c in modules), [c["display"] for c in cands if c["layer"] == "code"]

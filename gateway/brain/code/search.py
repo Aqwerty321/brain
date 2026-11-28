@@ -39,7 +39,7 @@ OUTLINE_RE = re.compile(r"\b(outline|structure|symbols?|overview|what'?s|content
 SUBCLASS_RE = re.compile(r"\b(subclass(es)?|implementations?|implementers?|inherit(s|ing)?\s+from|derived from|children of)\b", re.I)
 CHANGED_RE = re.compile(r"\b(what('?s| has| have)?\s+changed|changes?\s+since|changed\s+since|recent(ly)?\s+changed|diff\s+(since|against|vs))\b", re.I)
 IMPACT_RE = re.compile(
-    r"\b(impact|blast radius|what (would|will|might|could) break|affected by|dependents? of|who depends on|"
+    r"\b(impact|blast radius|what (would|will|might|could) break|what breaks|breaks? if|affected by|dependents? of|who depends on|"
     r"tests? (for|covering|that (cover|exercise|test|call))|which tests|safe to (change|rename|remove|delete))\b", re.I)
 HOTSPOT_RE = re.compile(r"\b(largest|biggest|longest|most[- ](called|used|referenced|depended[- ]on)|hot ?spots?|fan[- ]in)\b", re.I)
 SCOPE_RE = re.compile(r"\b(?:in|under|within)\s+[`'\"]?([\w./-]*[./][\w./-]*)")

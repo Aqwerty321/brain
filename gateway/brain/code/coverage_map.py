@@ -45,7 +45,8 @@ def build(slug: str, timeout_s: int = 3600) -> dict:
     root, test_cmd = Path(row[0]), row[1]
     sub, argv = parse_test_command(test_cmd)
     cwd = (root / sub).resolve()
-    py = argv[0] if Path(argv[0]).is_absolute() else str((cwd / argv[0]).resolve()) if "/" in argv[0] else argv[0]
+    # a venv's python is a symlink: resolving it would leave the venv (and its pytest-cov) behind
+    py = argv[0] if Path(argv[0]).is_absolute() else os.path.normpath(cwd / argv[0]) if "/" in argv[0] else argv[0]
     check = subprocess.run([py, "-c", "import pytest_cov"], cwd=cwd, capture_output=True, text=True)
     if check.returncode != 0:
         raise RuntimeError(f"pytest-cov is not installed in {py}")
@@ -60,8 +61,10 @@ def build(slug: str, timeout_s: int = 3600) -> dict:
     seconds = round(time.time() - t0)
     if not data.exists():
         raise RuntimeError(f"no coverage data (exit {proc.returncode}): {proc.stdout[-300:]} {proc.stderr[-300:]}")
-    summary = next((line for line in reversed(proc.stdout.splitlines()) if re.search(r"\d+ (passed|failed)", line)), "")
-    return store(slug, root, data, seconds, summary)
+    out_lines = (proc.stdout + "\n" + proc.stderr).splitlines()
+    summary = next((line for line in reversed(out_lines) if re.search(r"\d+ (passed|failed|error)", line)), "")
+    res = store(slug, root, data, seconds, summary or f"exit {proc.returncode}: {' | '.join(out_lines[-3:])[:180]}")
+    return res | {"exit": proc.returncode}
 
 
 def store(slug: str, root: Path, data: Path, seconds: int, summary: str = "") -> dict:
@@ -74,14 +77,22 @@ def store(slug: str, root: Path, data: Path, seconds: int, summary: str = "") ->
             if node:   # "" = executed outside any test (imports, collection)
                 contexts[cid] = node
         line_bits = db.execute("SELECT file_id, context_id, numbits FROM line_bits").fetchall()
+        # branch coverage (`branch = true`, stratakinesis) stores arcs (from, to) instead; negative = entry/exit
+        arcs = db.execute("SELECT file_id, context_id, fromno, tono FROM arc").fetchall() if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='arc'").fetchone() else []
     finally:
         db.close()
+    executed = [(f, c, numbits_to_lines(bits)) for f, c, bits in line_bits]
+    by_fc: dict[tuple[int, int], set[int]] = {}
+    for f, c, a, b in arcs:
+        by_fc.setdefault((f, c), set()).update(n for n in (a, b) if n > 0)
+    executed += [(f, c, sorted(ns)) for (f, c), ns in by_fc.items()]
     nodes = sorted(set(contexts.values()))
     idx = {n: i for i, n in enumerate(nodes)}
     lines: dict[tuple[str, int], set[int]] = {}
     shas: dict[str, str] = {}
     root_s = str(root.resolve()) + "/"
-    for fid, cid, bits in line_bits:
+    for fid, cid, executed_lines in executed:
         if cid not in contexts:
             continue
         path = files.get(fid, "")
@@ -94,7 +105,7 @@ def store(slug: str, root: Path, data: Path, seconds: int, summary: str = "") ->
             except OSError:
                 continue
         t = idx[contexts[cid]]
-        for ln in numbits_to_lines(bits):
+        for ln in executed_lines:
             lines.setdefault((rel, ln), set()).add(t)
     with connect() as conn, conn.transaction():
         conn.execute("DELETE FROM code.cov_lines WHERE repo=%s", (slug,))
