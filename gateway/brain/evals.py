@@ -63,7 +63,7 @@ def suite_rows(suite: str, label: str = "cli") -> list[dict]:
         out = []
         for f in sorted((EVAL_DIR / "data").glob("docs_*.jsonl")):
             repo = f.stem.removeprefix("docs_")
-            d = _run("eval_docs", "--repo", repo, "--summaries")[-1]
+            d = _run("eval_docs", "--repo", repo)[-1]   # summaries are in the index since 2026-11-28
             m, s = d["metrics"], d.get("with_summaries", {})
             out.append({"suite": "docs", "set": f"{repo} {m['n']} q",
                         "result": f"hit@1 {m['hit@1']:.2f} · hit@3 {m['hit@3']:.2f} · MRR {m['mrr']:.2f}"

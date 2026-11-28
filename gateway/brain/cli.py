@@ -288,7 +288,7 @@ def brain_hooks() -> dict:
         "SessionStart": [{"hooks": [h("session-start", 5)]}],
         "PreCompact": [{"hooks": [h("pre-compact", 8)]}],
         "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__brain__retain|mcp__brain__code_context|mcp__brain__recall",
-                        "hooks": [h("pre-tool", 3)]}],
+                        "hooks": [h("pre-tool", 5)]}],   # 5 s: the commit gate also runs gitleaks
         "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|WebFetch|WebSearch|mcp__.*", "hooks": [h("post-tool", 3)]}],
         # a failed call never reaches PostToolUse: failing test runs (non-zero exit) and output the model still saw
         "PostToolUseFailure": [{"matcher": "Bash|WebFetch|WebSearch|mcp__.*", "hooks": [h("post-tool-failure", 3)]}],

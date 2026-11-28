@@ -1,0 +1,10 @@
+# gitleaks (brain's commit gate runs `gitleaks git --pre-commit --staged`): the default rules, minus two things in this
+# repo that are secret-shaped on purpose (the only findings of a full-history scan on 2026-11-28).
+[extend]
+useDefault = true
+
+[allowlist]
+description = "brain: redaction test fixtures; the local model server's placeholder API key; model names"
+paths = ['''gateway/tests/test_redact\.py''']
+regexTarget = "line"
+regexes = ['''(?i)_API_KEY=local\b''', '''(?i)HINDSIGHT_API_[A-Z_]*MODEL=''']

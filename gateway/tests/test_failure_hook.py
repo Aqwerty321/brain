@@ -93,3 +93,22 @@ def test_the_commit_gate_names_only_the_files_with_secrets(tmp_path):
     data = asyncio.run(server.hook_pre_tool({"session_id": "pytest-gate", "cwd": str(tmp_path), "tool_name": "Bash",
                                              "tool_input": {"command": f"cat > notes.txt <<'EOF'\n{commit}\nEOF"}}))
     assert b"deny" not in data.body
+
+
+@pytest.mark.skipif(__import__("shutil").which("gitleaks") is None, reason="gitleaks not installed")
+def test_gitleaks_catches_what_brains_patterns_miss(tmp_path):
+    import json
+    import subprocess
+
+    from brain.redact import redact
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    line = 'client.connect("' + "glpat-" + "x7Kq2M9pLr4TzW8nB3vY" + '")\n'   # a bare GitLab token, no keyword around it
+    (tmp_path / "deploy.py").write_text(line)
+    assert redact(line)[1] == []                                            # brain's own patterns don't see it
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    commit = " ".join(["git", "commit", "-m", "'deploy'"])
+    r = asyncio.run(server.hook_pre_tool({"session_id": "pytest-gate", "cwd": str(tmp_path), "tool_name": "Bash",
+                                          "tool_input": {"command": commit}}))
+    out = json.loads(r.body)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and "gitleaks:gitlab-pat" in out["permissionDecisionReason"]
+    assert "glpat-" not in out["permissionDecisionReason"]                  # the reason never carries the secret

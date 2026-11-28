@@ -53,8 +53,8 @@ def build(slug: str, timeout_s: int = 3600) -> dict:
     VAR.mkdir(parents=True, exist_ok=True)
     data = VAR / f"{slug}.coverage"
     data.unlink(missing_ok=True)
-    cmd = [py, *argv[1:], f"--cov={root}", "--cov-context=test", "--cov-report=", "-p", "no:cacheprovider", "-q",
-           "-m", "not perf"]
+    cmd = [py, *argv[1:], f"--cov={root}", "--cov-context=test", "--cov-report=", "-p", "no:cacheprovider", "-m", "not perf"]
+    # (no extra -q: the repo's command usually has one, and -qq drops the "N passed" line the summary is read from)
     t0 = time.time()
     proc = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout_s,
                           env={**os.environ, "COVERAGE_FILE": str(data)})

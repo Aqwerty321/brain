@@ -39,7 +39,8 @@ def read_pdf(path: Path) -> tuple[str, list[Page], list[Bookmark]]:
                           "pypdfium2)") from e
     pdf = pdfium.PdfDocument(str(path))
     try:
-        pages = [Page(i + 1, pdf[i].get_textpage().get_text_range()) for i in range(len(pdf))]
+        pages = [Page(i + 1, pdf[i].get_textpage().get_text_range().replace("\r\n", "\n").replace("\r", "\n"))
+                 for i in range(len(pdf))]
         marks = [Bookmark((b.get_title() or "").strip(), b.level, (b.page_index or 0) + 1) for b in pdf.get_toc()
                  if b.page_index is not None]
         title = (pdf.get_metadata_dict().get("Title") or "").strip() or path.stem
@@ -59,7 +60,7 @@ def build_nodes(title: str, pages: list[Page], marks: list[Bookmark]) -> list[No
     n_pages = len(pages)
     text_of = {p.number: p.text for p in pages}
     usable = [b for b in marks if b.title and 1 <= b.page <= n_pages]
-    ascending = all(a.page <= b.page for a, b in zip(usable, usable[1:]))
+    ascending = all(a.page <= b.page for a, b in zip(usable, usable[1:], strict=False))
     nodes: list[Node] = []
     if len(usable) >= MIN_OUTLINE and ascending:
         stack: list[tuple[int, str]] = []
@@ -77,6 +78,7 @@ def build_nodes(title: str, pages: list[Page], marks: list[Bookmark]) -> list[No
     else:
         for p in pages:
             if p.text.strip():
-                nodes.append(Node(f"{p.number:04d}", None, 1, f"page {p.number}", p.number, p.number, p.number,
-                                  f"{title}, page {p.number}\n{p.text[:MAX_NODE_CHARS]}", _lead(p.text)))
+                first = next((ln.strip() for ln in p.text.splitlines() if ln.strip()), "")[:80]
+                nodes.append(Node(f"{p.number:04d}", None, 1, f"page {p.number}: {first}" if first else f"page {p.number}",
+                                  p.number, p.number, p.number, f"{title}, page {p.number}\n{p.text[:MAX_NODE_CHARS]}", _lead(p.text)))
     return nodes

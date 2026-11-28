@@ -37,6 +37,7 @@ CODE_EXT = {
     ".py": "python", ".pyi": "python", ".ts": "typescript", ".tsx": "typescript", ".js": "javascript",
     ".jsx": "javascript", ".go": "go", ".rs": "rust", ".c": "c", ".h": "c", ".cc": "cpp", ".cpp": "cpp",
     ".hpp": "cpp", ".java": "java", ".kt": "kotlin", ".rb": "ruby", ".sh": "shell", ".sql": "sql",
+    ".mjs": "javascript", ".cjs": "javascript", ".swift": "swift", ".cs": "csharp", ".php": "php", ".scala": "scala", ".lua": "lua",
 }
 CONFIG_EXT = {".toml", ".yaml", ".yml", ".json", ".cfg", ".ini"}
 
@@ -231,6 +232,36 @@ def index_repo(root: Path, slug: str | None = None, exclude: list[str] | None = 
             graph = cgraph if graph is None else merge_graphs(graph, cgraph)
         except Exception as e:   # C/C++ is additive: the Python graph still indexes
             indexers["c/c++"] = f"failed: {e}"[:300]
+    rs_files = [p for p in texts if p.endswith(".rs")]
+    rust_done: set[str] = set()
+    if rs_files:
+        from .clang import merge_graphs
+        from .rust import crate_roots, run_crate, rust_analyzer
+        if rust_analyzer():
+            crates = []
+            for n, crate in enumerate(crate_roots(root, rs_files)):
+                try:
+                    rpath, rver = run_crate(root, slug, crate, n)
+                    keep_r = set(texts)
+                    rgraph = read_graph(rpath, include=lambda p: p in keep_r)
+                    rust_done |= set(rgraph.files)
+                    graph = rgraph if graph is None else merge_graphs(graph, rgraph)
+                    crates.append(crate)
+                    indexers["rust"] = f"{rver} ({len(crates)} crates: {', '.join(crates)})"
+                except Exception as e:   # additive, like C/C++
+                    indexers[f"rust:{crate}"] = f"failed: {e}"[:200]
+    from .treesitter import LANG_BY_EXT
+    rest = [p for p in texts if Path(p).suffix.lower() in LANG_BY_EXT and p not in rust_done]
+    if rest:   # no SCIP indexer for these: definitions only, from cached tree-sitter grammars
+        from .clang import merge_graphs
+        from .treesitter import graph as ts_graph
+        try:
+            tg = ts_graph(root, rest, slug)
+            if tg is not None:
+                graph = tg if graph is None else merge_graphs(graph, tg)
+                indexers["tree-sitter"] = f"{len(tg.files)} files ({', '.join(sorted(set(tg.files.values())))})"
+        except Exception as e:
+            indexers["tree-sitter"] = f"failed: {e}"[:200]
     rep.seconds["scip"] = round(time.perf_counter() - t, 2)
 
     head = _git(root, "rev-parse", "HEAD").strip() or None

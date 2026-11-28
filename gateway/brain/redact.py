@@ -5,6 +5,7 @@ mostly secrets. Patterns cover common provider token formats, private keys, JWTs
 URLs and KEY=VALUE assignments with secret-ish names."""
 from __future__ import annotations
 
+import os
 import re
 
 PATTERNS: list[tuple[str, re.Pattern]] = [
@@ -44,3 +45,23 @@ def mostly_secret(original: str, redacted: str) -> bool:
     core = re.sub(r"\[REDACTED(:[a-z_]+)?\]", "", redacted)
     words = [w for w in re.findall(r"[A-Za-z][A-Za-z'-]{2,}", core) if not re.fullmatch(r"[A-Z0-9_]+", w)]
     return len(words) < 5
+
+
+def gitleaks_staged(repo_dir: str, timeout: float = 3.0) -> list[tuple[str, str, int]] | None:
+    """gitleaks' findings in the staged changes as (rule, file, line), never the secret; [] when clean; None when
+    gitleaks isn't installed or doesn't finish (the commit gate then relies on brain's own patterns). The repo's own
+    .gitleaks.toml (allowlists) applies."""
+    import json
+    import shutil
+    import subprocess
+    exe = shutil.which("gitleaks") or ("/opt/homebrew/bin/gitleaks" if os.path.exists("/opt/homebrew/bin/gitleaks") else None)
+    if not exe:
+        return None
+    try:
+        r = subprocess.run([exe, "git", "--pre-commit", "--staged", "--no-banner", "--redact", "--log-level", "error",
+                            "-f", "json", "-r", "-", "--exit-code", "0", repo_dir], capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            return None
+        return [(f.get("RuleID", "?"), f.get("File", "?"), int(f.get("StartLine") or 0)) for f in json.loads(r.stdout or "[]")]
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, OSError):
+        return None

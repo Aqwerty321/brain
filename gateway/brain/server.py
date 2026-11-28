@@ -807,7 +807,7 @@ async def hook_pre_tool(data: dict) -> Response:
                 notes.insert(0, f"brain guardrail: recorded constraints/decisions mention {base}:")
         elif tool == "Bash" and any(sub == "commit" for sub, _ in git_runs(inp.get("command", ""))):
             import subprocess
-            from .redact import redact
+            from .redact import gitleaks_staged, redact
             diff = (await asyncio.to_thread(subprocess.run, ["git", "-C", cwd or ".", "diff", "--cached", "-U0", "--no-color"],
                                             capture_output=True, text=True)).stdout
             per_file: dict[str, list[str]] = {}
@@ -817,8 +817,10 @@ async def hook_pre_tool(data: dict) -> Response:
                     cur_file = l[6:] if l.startswith("+++ b/") else ""
                 elif l.startswith("+"):
                     per_file.setdefault(cur_file, []).append(l[1:])
-            hits = {f: redact("\n".join(lines))[1] for f, lines in per_file.items()}
-            hits = {f: k for f, k in hits.items() if k}
+            hits = {f: set(k) for f, k in ((f, redact("\n".join(lines))[1]) for f, lines in per_file.items()) if k}
+            # gitleaks' rule set on top of brain's own patterns, when installed (None: not installed or it failed)
+            for rule, f, _line in await asyncio.to_thread(gitleaks_staged, cwd or ".") or []:
+                hits.setdefault(f, set()).add(f"gitleaks:{rule}")
             kinds = sorted({k for ks in hits.values() for k in ks})
             if kinds:
                 files = sorted(hits)   # only the files whose added lines matched

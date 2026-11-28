@@ -20,25 +20,46 @@ def test_bookmarks_become_nested_sections_spanning_their_pages():
 
 
 def test_too_few_or_out_of_order_bookmarks_fall_back_to_pages():
-    assert [n.title for n in build_nodes("Spec", PAGES, [Bookmark("Only one", 0, 1)])][:2] == ["page 1", "page 2"]
+    titles = [n.title for n in build_nodes("Spec", PAGES, [Bookmark("Only one", 0, 1)])]
+    assert titles[0].startswith("page 1: text of page 1") and titles[1].startswith("page 2:")
     jumbled = [Bookmark("A", 0, 5), Bookmark("B", 0, 2), Bookmark("C", 0, 7)]
     assert len(build_nodes("Spec", PAGES, jumbled)) == 8
 
 
-@pytest.mark.skipif(importlib.util.find_spec("pypdfium2") is None, reason="pypdfium2 not installed (optional)")
-def test_a_real_pdf_indexes_as_a_doc(tmp_path):
+def _text_pdf(path, pages):
+    """A real PDF with one text line per page line (pdfium's own writer, Helvetica)."""
     import pypdfium2 as pdfium
-
-    from brain.db import connect
-    from brain.docs.store import index_file
+    import pypdfium2.raw as pr
     pdf = pdfium.PdfDocument.new()
-    for _ in range(3):
-        pdf.new_page(200, 200)
-    out = tmp_path / "spec.pdf"
-    pdf.save(str(out))
-    doc_id, changed = index_file(out, "pytest-pdf", "spec.pdf")
+    font = pr.FPDFText_LoadStandardFont(pdf.raw, b"Helvetica")
+    for text in pages:
+        page = pdf.new_page(612, 792)
+        for i, line in enumerate(text.split("\n")):
+            obj = pr.FPDFPageObj_CreateTextObj(pdf.raw, font, 12)
+            buf = (line + "\0").encode("utf-16-le")
+            pr.FPDFText_SetText(obj, (pr.FPDF_WCHAR * (len(buf) // 2)).from_buffer_copy(buf))
+            pr.FPDFPageObj_Transform(obj, 1, 0, 0, 1, 50, 720 - 18 * i)
+            pr.FPDFPage_InsertObject(page.raw, obj)
+        pr.FPDFPage_GenerateContent(page.raw)
+    pdf.save(str(path))
+
+
+@pytest.mark.skipif(importlib.util.find_spec("pypdfium2") is None, reason="pypdfium2 not installed (optional)")
+def test_a_real_pdf_indexes_and_is_searchable(tmp_path):
+    from brain.db import connect
+    from brain.docs.store import index_file, read_node, search_nodes
+    out = tmp_path / "gear-spec.pdf"
+    _text_pdf(out, ["Gear spec\nTeeth must mesh at the pitch circle.", "Ratchet spec\nThe pawl releases above 3 N m.",
+                    "Limits\nBacklash under 0.1 mm."])
+    doc_id, changed = index_file(out, "pytest-pdf", "gear-spec.pdf")
     try:
-        assert changed
+        assert changed and index_file(out, "pytest-pdf", "gear-spec.pdf") == (doc_id, False)   # unchanged bytes: skipped
+        with connect() as c:
+            hits = search_nodes(c, "when does the pawl release", "pytest-pdf", 5)
+            kind = c.execute("SELECT kind, line_count FROM docs.documents WHERE id=%s", (doc_id,)).fetchone()
+        assert kind == ("pdf", 3)
+        assert hits and hits[0][1] == "0002" and hits[0][3] == "page 2: Ratchet spec"
+        assert "pawl releases above 3 N m" in read_node(f"{doc_id}:0002", "pytest-pdf")
     finally:
         with connect() as c:
             c.execute("DELETE FROM docs.nodes WHERE doc_id=%s", (doc_id,))
