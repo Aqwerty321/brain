@@ -22,21 +22,32 @@ def _sha(text: str) -> str:
 
 
 def index_file(path: Path, repo: str | None = None, rel: str | None = None) -> tuple[int, bool]:
-    """Returns (doc_id, changed). Unchanged files (same sha) are skipped."""
+    """Returns (doc_id, changed). Unchanged files (same sha) are skipped. Markdown, or a PDF (docs/pdf.py: sections from
+    its bookmarks, else pages; "lines" are page numbers)."""
     path = path.resolve()
-    text = path.read_text(errors="replace")
-    sha = _sha(text)
-    title = next((m.group(1).strip() for m in re.finditer(r"^#\s+(.+)$", text, re.M)), path.stem)
+    pdf = path.suffix.lower() == ".pdf"
+    if pdf:
+        import hashlib
+        text, sha = "", hashlib.sha256(path.read_bytes()).hexdigest()
+    else:
+        text = path.read_text(errors="replace")
+        sha = _sha(text)
     with connect() as conn, conn.transaction():
         cur = conn.execute("SELECT id, sha256 FROM docs.documents WHERE path=%s AND valid_to IS NULL", (str(path),)).fetchone()
         if cur and cur[1] == sha:
             return cur[0], False
+        if pdf:
+            from .pdf import build_nodes, read_pdf
+            title, pages, marks = read_pdf(path)
+            nodes, kind, nlines = build_nodes(title, pages, marks), "pdf", len(pages)
+        else:
+            title = next((m.group(1).strip() for m in re.finditer(r"^#\s+(.+)$", text, re.M)), path.stem)
+            nodes, kind, nlines = parse(text, title), "md", text.count("\n") + 1
         if cur:
             conn.execute("UPDATE docs.documents SET valid_to=now() WHERE id=%s", (cur[0],))
         doc_id = conn.execute(
-            "INSERT INTO docs.documents (path, repo, rel_path, title, kind, sha256, line_count) VALUES (%s,%s,%s,%s,'md',%s,%s) RETURNING id",
-            (str(path), repo, rel, title[:300], sha, text.count("\n") + 1)).fetchone()[0]
-        nodes = parse(text, title)
+            "INSERT INTO docs.documents (path, repo, rel_path, title, kind, sha256, line_count) VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id",
+            (str(path), repo, rel, title[:300], kind, sha, nlines)).fetchone()[0]
         with conn.cursor() as c:
             c.executemany(
                 """INSERT INTO docs.nodes (doc_id, node_id, parent, level, title, start_line, end_line, subtree_end, text, lead, tsv)

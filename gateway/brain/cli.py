@@ -529,8 +529,10 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--record", action="store_true", help="append the results to EVAL.md's self-eval table")
     s = sub.add_parser("rebuild", help="recreate indexes from mirror + repos into BRAIN_PG_DSN (test on a scratch DB)")
     s.add_argument("--scratch", action="store_true", help="target the brain_scratch database")
-    for planned in ["index-doc"]:
-        sub.add_parser(planned, help="(lands in a later phase)")
+    s = sub.add_parser("index-doc", help="index a Markdown or PDF document outside any repo (specs, papers) as a global doc")
+    s.add_argument("path")
+    s.add_argument("--repo", help="attach it to a repo's docs instead of the global ones")
+    s.add_argument("--summarize", action="store_true", help="also write the sections' one-line summaries now (local LLM)")
     a = p.parse_args(argv)
     if a.cmd == "doctor":
         from . import doctor
@@ -549,6 +551,45 @@ def main(argv: list[str] | None = None) -> int:
         if a.record:
             print("recorded in EVAL.md")
         return 0 if not any(r["result"].startswith("FAILED") for r in rows) else 1
+    if a.cmd == "index-doc":
+        from .docs.store import index_file
+        p = Path(a.path).expanduser().resolve()
+        doc_id, changed = index_file(p, a.repo, p.name)
+        print(f"doc {doc_id}: {'indexed' if changed else 'unchanged'} ({p.name}); browse with doc_tree('{doc_id}')")
+        if a.summarize:
+            from .docs.summarize import summarise_doc
+            print(f"{summarise_doc(doc_id)} sections summarised")
+        return 0
+    if a.cmd == "docs-summarize":
+        from .db import connect
+        from .docs.store import resolve_doc
+        from .docs.summarize import summarise_doc
+        from .jobs import lease
+        with connect() as conn:
+            if a.doc:
+                d = resolve_doc(conn, a.doc, a.repo)
+                ids = [d[0]] if d else []
+            else:
+                ids = [r[0] for r in conn.execute("SELECT id FROM docs.documents WHERE valid_to IS NULL AND repo IS NOT DISTINCT FROM %s "
+                                                  "ORDER BY line_count DESC", (a.repo,))]
+        with lease("docs-summarize", wait_s=600, who="cli"):
+            for i in ids:
+                print(f"doc {i}: {summarise_doc(i)} sections summarised", flush=True)
+        return 0
+    if a.cmd == "coverage-map":
+        from .db import connect
+        if a.enable or a.disable:
+            with connect() as conn:
+                conn.execute("UPDATE code.repos SET settings = settings || %s::jsonb WHERE slug=%s",
+                             (json.dumps({"coverage_map": bool(a.enable)}), a.slug))
+            print(f"coverage map {'enabled' if a.enable else 'disabled'} for {a.slug}")
+            if a.disable:
+                return 0
+        from .code.coverage_map import build
+        from .jobs import lease
+        with lease(f"coverage:{a.slug}", wait_s=600, who="cli"):
+            print(json.dumps(build(a.slug), indent=1))
+        return 0
     if a.cmd == "rebuild":
         import os
         if a.scratch:
