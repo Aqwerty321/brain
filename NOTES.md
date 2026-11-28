@@ -208,5 +208,18 @@ Source: a subagent read ~30 files via `gh api`, read-only. Its findings were ver
   purged): indexing stays offline. rust-analyzer runs with `CARGO_NET_OFFLINE=true`; a crate whose dependencies aren't
   in the local cargo registry (stratakinesis' rapier spike) can't be analysed and falls to tree-sitter definitions.
 - **Hindsight keeps a deleted bank's queued operations.** Recreating a bank under the same name picked ~95 of them back
-  up; cancel them first (`DELETE /v1/default/banks/{bank}/operations/{op}`), as `lme_ku.drop_bank` does.
+  up; cancel them first (`DELETE /v1/default/banks/{bank}/operations/{op}`). The operations list caps `limit` at 100:
+  the first `lme_ku.drop_bank` asked for 200, got a 422, read it as "nothing queued" and cancelled nothing, so work
+  still running after the delete left 301 units under 6 bank ids with no bank. A running operation is cancelled
+  cooperatively and can still write, so `drop_bank` now waits until nothing is pending or processing, and the eval
+  re-creates and deletes each of its scratch banks once more at the end (`--sweep` for leftovers).
+- **Hindsight observations have no document of their own.** Recall returns observations (Hindsight's consolidation of
+  several facts) with `document_id: null`, and brain's quarantine filter was keyed on document ids, so a quarantined
+  retain came back through its observation (found when a recency trial moved one to the top of a recall-set query).
+  Recall now asks for `include.source_facts` (unlimited) and an observation takes the worst status of its sources
+  (`server.memory_status`). Hindsight's own reflect reads the whole bank, quarantined facts included, so `reflect`
+  is brain's now: the same governed recall, then the local LLM.
+- **The LongMemEval eval reads the S set** (`longmemeval_s_cleaned.json`, about 50 sessions per question, most of them
+  unrelated), not the oracle file its first docstring named: hence 10-15 minutes of extraction per question. Its first
+  scorer (keyword overlap) counted "every two weeks" as the answer "every week"; the local LLM judges each fact now.
 

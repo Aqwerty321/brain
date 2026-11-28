@@ -285,6 +285,28 @@ collected ran no measured line in that run, e.g. skipped); 32,560 executed lines
 ran them. The repo's own `branch = true` setting stores arcs, which the map reads as well as line bits. The working
 tree is unchanged by the run (checked with git status before/after).
 
+## Quarantine reaches observations; memory recency on the recall sets (2026-11-28)
+
+**Defect found.** Hindsight returns observations (its consolidation of several facts) without a document id, and the
+quarantine filter matched on document ids, so a quarantined retain came back through its observation. It showed up when
+a recency trial moved one to the top of the brain-set query "why do heavy jobs only hold off under critical memory
+pressure". After the fix (recall asks for `include.source_facts`; an observation takes the worst status of its
+sources), that query's 20 observations all trace to their source documents, and the quarantined fact and its
+observation are both dropped. Hindsight's reflect read the whole bank, so `reflect` now runs on the same governed recall
+plus the local LLM.
+
+**Recency: the newer of two near-equal memories first** (`recall_recency_beta`: a dated memory's score × (1 + beta ×
+(date rank − 0.5)), centred so memories gain nothing over code and docs). Recall sets, balanced preset, after the fix:
+
+| Set | beta 0 | beta 0.15 | beta 0.3 |
+|---|---|---|---|
+| brain 26 q | hit@1 0.46 · hit@3 0.65 · MRR 0.591 | 0.46 · 0.65 · 0.591 | 0.46 · 0.65 · 0.591 |
+| graphkv 26 q | 0.77 · 0.85 · 0.811 | 0.77 · 0.85 · 0.811 | 0.77 · 0.85 · 0.811 |
+| stratakinesis 27 q | 0.81 · 0.89 · 0.864 | 0.81 · 0.93 · 0.873 | 0.81 · 0.93 · 0.873 |
+
+Before the fix, beta 0.15 cost the brain set one hit@1 (MRR 0.586 → 0.567): the leaked observation was what moved up.
+Latencies in these runs (p50 ~770 ms) are not comparable with the table below: LongMemEval extraction ran alongside.
+
 ## Self-eval (automatic: `brain eval all --record`, weekly in the nightly job)
 
 | Date | Suite | Set | Result | p50 / p95 ms |
@@ -295,3 +317,4 @@ tree is unchanged by the run (checked with git status before/after).
 | 2026-11-28 | recall | stratakinesis 27 q (balanced) | hit@1 0.81 · hit@3 0.89 · MRR 0.86 · ceiling 0.96 | 415 / 426 |
 | 2026-11-28 | docs | eval-stratakinesis 41 q | hit@1 0.61 · hit@3 0.78 · MRR 0.72 (summaries ablation: MRR 0.71, 113/375 summarised) | 1.9 / - |
 | 2026-11-28 | usage | last 7 d, 3 of 3 retrievals judgeable | used@1 0.00 · used@3 0.00 · used@any 0.00 · MRR 0.00, 3 misses | - |
+| 2026-11-28 | lme-ku | LongMemEval-S knowledge-update, 7 q (keyword-scored: overcounts, see "LongMemEval knowledge-update") | hindsight hit@1 0.29 hit@3 0.43 · rerank hit@1 0.43 hit@3 0.86 · recency hit@1 0.71 hit@3 0.86 | - |

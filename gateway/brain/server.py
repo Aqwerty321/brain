@@ -123,10 +123,39 @@ def recall_cfg(depth: str = "auto") -> dict:
         chars = int(os.getenv("BRAIN_RECALL_RERANK_CHARS", chars))
     g = [float(x) for x in gate_spec.split(",")]
     return {"gate": (g[0], int(g[1]), int(g[2])), "chars": int(chars), "preset": name,
-            "passage": os.getenv("BRAIN_RECALL_PASSAGE", "1") == "1"}
+            "passage": os.getenv("BRAIN_RECALL_PASSAGE", "1") == "1",
+            "recency": float(os.getenv("BRAIN_RECALL_RECENCY", _brain_cfg().get("recall_recency_beta", 0.0)))}
 
 
-async def recall_candidates(query: str, scope: str, repo: str | None, status: dict[str, str] | None = None) -> list[dict]:
+def recency_factors(whens: list[str | None], beta: float) -> list[float]:
+    """Score factors that put the newer of two near-equal memories first: 1 + beta * (r - 0.5), r the memory's date
+    rank 0..1 among the distinct dates in the list. Centred, so memories as a whole gain nothing over code and docs.
+    Undated memories, and lists with fewer than two dates, are left alone (factor 1)."""
+    dated = sorted({w[:19] for w in whens if w})
+    if beta <= 0 or len(dated) < 2:
+        return [1.0] * len(whens)
+    rank = {d: i / (len(dated) - 1) for i, d in enumerate(dated)}
+    return [1 + beta * (rank[w[:19]] - 0.5) if w else 1.0 for w in whens]
+
+
+def memory_status(c: dict, statuses: dict[str, str]) -> str:
+    """A recall candidate's governance status. A fact has its own document. An observation (Hindsight's consolidation
+    of several facts) has none and takes its sources': quarantined if ANY source is quarantined or rejected (poisoned or
+    refused content must not come back through a summary), superseded only when every source is, provisional when a
+    live source is unreviewed or a source could not be traced. Code and docs hits are approved."""
+    if c.get("doc"):
+        return statuses.get(c["doc"], "approved")
+    srcs = [statuses.get(d, "approved") for d in c.get("sources") or []]
+    if any(s in ("quarantined", "rejected") for s in srcs):
+        return "quarantined"
+    live = [s for s in srcs if s != "superseded"] + (["provisional"] if c.get("unresolved") else [])
+    if srcs and not live:
+        return "superseded"
+    return "provisional" if "provisional" in live else "approved"
+
+
+async def recall_candidates(query: str, scope: str, repo: str | None, status: dict[str, str] | None = None,
+                            memory_only: bool = False) -> list[dict]:
     """Run the memory / code / docs arms in parallel; candidates carry their per-arm rank. An arm that fails is
     recorded in `status` (layer -> reason), so the answer can say a layer is down instead of looking complete."""
     status = {} if status is None else status
@@ -141,7 +170,8 @@ async def recall_candidates(query: str, scope: str, repo: str | None, status: di
             status[f"memory {bank}"] = f"{type(e).__name__} {str(e)[:60]}".strip()
             return []
         return [{"layer": "memory", "bank": bank, "id": r["id"], "doc": r.get("document_id"), "text": r["text"],
-                 "type": r.get("type"), "when": r.get("mentioned_at") or r.get("occurred_start"), "rank": i}
+                 "type": r.get("type"), "when": r.get("mentioned_at") or r.get("occurred_start"), "rank": i,
+                 "sources": r.get("source_documents") or [], "unresolved": r.get("sources_unresolved", 0)}
                 for i, r in enumerate(res[:30])]
 
     async def code_arm():
@@ -201,7 +231,7 @@ async def recall_candidates(query: str, scope: str, repo: str | None, status: di
                  "lead": r[4] or "",
                  "rank": i} for i, r in enumerate(rows)]
 
-    arms = [mem_arm(b) for b in banks(scope, repo)] + [code_arm(), docs_arm()]
+    arms = [mem_arm(b) for b in banks(scope, repo)] + ([] if memory_only else [code_arm(), docs_arm()])
     for res in await asyncio.gather(*arms):
         cands.extend(res)
     return cands
@@ -253,16 +283,18 @@ def best_passage(text: str, query: str, chars: int) -> str:
 
 async def rank_candidates(query: str, cands: list[dict], depth: str = "auto") -> tuple[list[dict], float]:
     """Status prefilter -> RRF across arms (k=60) -> MDEMG sparse gate -> ONE cross-encoder rerank -> score.
-    Quarantined/rejected memories are dropped BEFORE the gate so they never take a rerank slot."""
+    Quarantined/rejected memories, and observations consolidated from them (memory_status), are dropped BEFORE the
+    gate so they never take a rerank slot."""
     mem: Memory = STATE["memory"]
     models: Models = STATE["models"]
     cfg = recall_cfg(depth)
     from .code.gate import sparse_gate
-    statuses = await mem.statuses([c["doc"] for c in cands if c.get("doc")])
-    cands = [c for c in cands if statuses.get(c.get("doc") or "", "approved") not in ("quarantined", "rejected")]
+    statuses = await mem.statuses(sorted({d for c in cands for d in ([c["doc"]] if c.get("doc") else c.get("sources") or [])}))
+    for c in cands:
+        c["status"] = memory_status(c, statuses)
+    cands = [c for c in cands if c["status"] not in ("quarantined", "rejected")]
     for c in cands:
         c["rrf"] = 1.0 / (60 + c["rank"] + 1)
-        c["status"] = statuses.get(c.get("doc") or "", "approved")
     ordered = sorted(cands, key=lambda c: -c["rrf"])
     active, _dropped = sparse_gate([(str(i), c["rrf"]) for i, c in enumerate(ordered[: max(40, cfg["gate"][2])])], *cfg["gate"])
     pool = [ordered[int(i)] for i, _ in active]
@@ -279,6 +311,10 @@ async def rank_candidates(query: str, cands: list[dict], depth: str = "auto") ->
     for c, sc in zip(pool, scores):
         c["score"] = sc * {"provisional": 0.9, "superseded": 0.4}.get(c["status"], 1.0) * (
             1.1 if (c.get("bank", "").startswith("repo-") or c["layer"] in ("code", "docs")) else 1.0)
+    if cfg["recency"]:   # newer of two near-equal memories first (config/brain.json recall_recency_beta; EVAL.md)
+        mems = [c for c in pool if c["layer"] == "memory"]
+        for c, f in zip(mems, recency_factors([c.get("when") for c in mems], cfg["recency"]), strict=True):
+            c["score"] *= f
     pool.sort(key=lambda c: -c["score"])
     return pool, rerank_ms
 
@@ -438,17 +474,38 @@ async def retain(content: str, kind: str = "fact", scope: str = "auto", source: 
     return out
 
 
+REFLECT_PROMPT = """You answer from a developer's saved memories: decisions, constraints, preferences and facts from
+past work. Use only the memories below. When two disagree, prefer the newer one and say the older was replaced. If they
+do not answer the question, say what is missing. Cite memory ids like [id:abc123] after each claim. Be brief.
+
+Question: {question}
+
+Memories (most relevant first; date, then status if not approved):
+{memories}"""
+REFLECT_MEMORIES = 12
+
+
 @mcp.tool(structured_output=False)
 async def reflect(question: str, scope: str = "auto", repo: str | None = None, ctx: Context = None) -> str:
-    """Synthesized answer over the scoped memory banks (slower; uses the local LLM)."""
+    """Synthesized answer over the scoped memories (slower; uses the local LLM)."""
+    # Built on recall's governed ranking, not Hindsight's own reflect: that one reads the whole bank, so quarantined
+    # and rejected memories (and observations consolidated from them) would reach the model.
     repo = repo or header_repo(ctx)
-    outs = []
-    for b in banks(scope, repo):
-        try:
-            outs.append(f"[{b}] " + await STATE["memory"].reflect(b, question))
-        except Exception as e:
-            outs.append(f"[{b}] unavailable: {e}")
-    return "\n\n".join(outs)
+    status: dict[str, str] = {}
+    cands = await recall_candidates(question, scope, repo, status, memory_only=True)
+    down = "".join(f" (DOWN: {k.partition(' ')[2]} {v})" for k, v in status.items())
+    if not cands:
+        return f"reflect: no memories found for {question!r} (scope={scope}, repo={repo or '-'}){down}"
+    pool, _ = await rank_candidates(question, cands)
+    mems = pool[:REFLECT_MEMORIES]
+    lines = "\n".join(
+        f"- [id:{c['id'][:12]} {(c.get('when') or '')[:10]}{'' if c['status'] == 'approved' else ' ' + c['status']}] "
+        f"{_short(c['text'], 500)}" for c in mems)
+    try:
+        answer = await STATE["models"].chat(REFLECT_PROMPT.format(question=question, memories=lines), max_tokens=700)
+    except Exception as e:
+        return f"reflect: the local LLM is unavailable ({type(e).__name__}); the memories it would use:{down}\n{lines}"
+    return f"reflect over {', '.join(banks(scope, repo))}: {len(mems)} memories{down}\n{answer}\n\nmemories used:\n{lines}"
 
 
 @mcp.tool(structured_output=False)

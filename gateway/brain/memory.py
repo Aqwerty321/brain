@@ -95,19 +95,23 @@ class Memory:
 
     # ------------------------------------------------------------------ read path
     async def recall(self, bank: str, query: str, max_tokens: int = 4096, budget: str = "mid") -> list[dict]:
+        """Hindsight recall. An observation (Hindsight's consolidation of several facts) has no document of its own, so
+        it gets `source_documents`, the brain documents of the facts it was built from, and `sources_unresolved`:
+        quarantine, rejection and supersession reach observations through these (server.memory_status)."""
         await self.ensure_bank(bank)
         r = await self.http.post(f"/v1/default/banks/{bank}/memories/recall",
-                                 json={"query": query, "max_tokens": max_tokens, "budget": budget})
-        r.raise_for_status()
-        return r.json().get("results", [])
-
-    async def reflect(self, bank: str, query: str, max_tokens: int = 1500) -> str:
-        await self.ensure_bank(bank)
-        r = await self.http.post(f"/v1/default/banks/{bank}/reflect", json={"query": query, "max_tokens": max_tokens},
-                                 timeout=300.0)
+                                 json={"query": query, "max_tokens": max_tokens, "budget": budget,
+                                       "include": {"source_facts": {"max_tokens": -1}}})   # -1: never truncated
         r.raise_for_status()
         data = r.json()
-        return data.get("text") or data.get("answer") or str(data)
+        facts = data.get("source_facts") or {}
+        results = data.get("results", [])
+        for x in results:
+            if not x.get("document_id") and x.get("source_fact_ids"):
+                docs = [(facts.get(i) or {}).get("document_id") for i in x["source_fact_ids"]]
+                x["source_documents"] = sorted({d for d in docs if d})
+                x["sources_unresolved"] = sum(1 for d in docs if not d)
+        return results
 
     async def statuses(self, document_ids: list[str]) -> dict[str, str]:
         if not document_ids:

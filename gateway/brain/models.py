@@ -31,6 +31,15 @@ class Models:
     async def close(self) -> None:
         await self.client.aclose()
 
+    async def chat(self, prompt: str, max_tokens: int = 300, temperature: float = 0.2) -> str:
+        """One completion from the locked extraction LLM (thinking off, as Hindsight runs it)."""
+        llm = cfg()["extraction_llm"]
+        body = {"model": llm["model"], "temperature": temperature, "max_tokens": max_tokens,
+                "messages": [{"role": "user", "content": prompt}], **llm.get("extra_body", {})}
+        r = await self.client.post("/v1/chat/completions", json=body, timeout=300)
+        r.raise_for_status()
+        return r.json()["choices"][0]["message"]["content"].strip()
+
     async def embed(self, texts: list[str], batch: int = 32) -> np.ndarray:
         c = cfg()["embedder"]
         order = sorted(range(len(texts)), key=lambda i: len(texts[i]))
