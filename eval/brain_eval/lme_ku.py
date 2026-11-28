@@ -36,8 +36,20 @@ def _ts(date: str) -> str:
     return d.replace("/", "-") + "T" + (rest.split(") ")[-1] if ") " in rest else "12:00") + ":00Z"
 
 
-def ingest(c: httpx.Client, bank: str, q: dict) -> int:
+def drop_bank(c: httpx.Client, bank: str) -> None:
+    """Cancel the bank's unfinished operations, then delete it: deleting a bank leaves its queued extraction work in
+    Hindsight's queue, and a bank recreated under the same name picks it back up."""
+    for _ in range(5):
+        ops = c.get(f"/v1/default/banks/{bank}/operations", params={"limit": 200}).json().get("operations", [])
+        live = [o["operation_id"] for o in ops if o["status"] in ("pending", "processing")]
+        if not live:
+            break
+        for op in live:
+            c.delete(f"/v1/default/banks/{bank}/operations/{op}")
     c.delete(f"/v1/default/banks/{bank}")
+
+
+def ingest(c: httpx.Client, bank: str, q: dict) -> int:
     c.put(f"/v1/default/banks/{bank}", json={"name": bank}).raise_for_status()
     ops = []
     for date, sess in sorted(zip(q["haystack_dates"], q["haystack_sessions"], strict=True), key=lambda x: x[0]):   # oldest first
@@ -73,8 +85,9 @@ async def main_async(a) -> dict:
     c = httpx.Client(base_url=HS, timeout=180)
     per = []
     try:
+        run = time.strftime("%H%M%S")
         for q in sample:
-            bank = f"lme-ku-{q['question_id'][:12]}"
+            bank = f"lme-ku-{run}-{q['question_id'][:8]}"   # unique per run: no stale queued work can attach
             ingest(c, bank, q)
             res = c.post(f"/v1/default/banks/{bank}/memories/recall", json={"query": q["question"], "max_tokens": 2000}).json()
             results = res.get("results", [])[:16]
@@ -88,7 +101,7 @@ async def main_async(a) -> dict:
                 row[name] = {k: answer_hit(str(q["answer"]), tops[:k]) for k in (1, 3)}
             row["top3_rerank"] = [r["text"][:160] for r in reranked[:3]]
             per.append(row)
-            c.delete(f"/v1/default/banks/{bank}")   # scratch eval bank
+            drop_bank(c, bank)   # scratch eval bank
             print(json.dumps({k: row[k] for k in ("question", "hindsight", "rerank", "recency")}), flush=True)
     finally:
         await models.close()
