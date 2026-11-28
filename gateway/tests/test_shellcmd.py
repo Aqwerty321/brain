@@ -87,3 +87,15 @@ def test_text_that_merely_mentions_failure_is_not_one():
     # viewing a log that holds a real failure is not this command failing
     assert only_viewers("tail -20 pytest.log | grep -n failed")
     assert failure_excerpt("tail -20 pytest.log", "1 failed, 3 passed in 0.12s") is None
+
+
+def test_a_test_run_is_judged_by_what_the_command_runs():
+    from brain.shellcmd import runs_tests
+    runs = ["pytest -q tests/test_x.py", "cd gateway && ../.venvs/brain/bin/python -m pytest -q", "uv run pytest", "npm test",
+            "npm run test:unit", "cargo test --release", "go test ./...", "make -j4 test", "timeout 600 pytest -x",
+            "bash -c 'pytest -q'", "python -m unittest discover"]
+    not_runs = ["git commit -m 'fix pytest config'", "git push origin main  # pytest-fail-1", "pip install pytest",
+                "uv add --dev pytest", "uv pip install pytest-cov", "find . -name pytest.ini", "grep -rn pytest .",
+                "echo pytest", "cat pytest.ini", "python -c 'import pytest'", "npm install", "git log --grep=pytest"]
+    assert [c for c in runs if not runs_tests(c)] == []
+    assert [c for c in not_runs if runs_tests(c)] == []

@@ -136,7 +136,10 @@ def extra_checks() -> list[tuple[str, str, str]]:
             stale_tok = [ev for ev, _m, c in cmds if tok and tok not in c]
             pre = " ".join(m for ev, m, _c in cmds if ev == "PreToolUse")
             post = " ".join(m for ev, m, _c in cmds if ev == "PostToolUse")
-            missing = [t for t, m in (("mcp__brain__retain", pre), ("Bash", pre), ("Edit", pre), ("WebFetch", post), ("mcp__", post)) if t not in m]
+            fail = " ".join(m for ev, m, _c in cmds if ev == "PostToolUseFailure")
+            missing = [f"{ev}:{t}" for ev, t, m in (("PreToolUse", "mcp__brain__retain", pre), ("PreToolUse", "Bash", pre),
+                                                    ("PreToolUse", "Edit", pre), ("PostToolUse", "WebFetch", post),
+                                                    ("PostToolUse", "mcp__", post), ("PostToolUseFailure", "Bash", fail)) if t not in m]
             ok = not stale_tok and not missing
             rows.append(("hooks", OK if ok else FAIL, f"{len(cmds)} brain hooks" + (f"; STALE TOKEN in {stale_tok}" if stale_tok else "")
                          + (f"; matchers miss {missing}" if missing else "")))

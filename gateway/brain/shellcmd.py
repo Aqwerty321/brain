@@ -187,6 +187,34 @@ def risky_command(cmd: str, _depth: int = 0) -> bool:
     return False
 
 
+# A test run, matched against what a simple command executes (its name and unquoted arguments), so a commit message,
+# a comment, `pip install pytest` or `find . -name pytest.ini` is not one.
+TEST_CMD = re.compile(r"\b(pytest|py\.test|unittest|tox|nox|npm (run )?test|pnpm (run )?test|yarn test|vitest|jest|cargo test|go test|"
+                      r"make (test|check)|ctest|mvn test|gradle test|rspec|phpunit|swift test|bazel test|mix test)\b")
+NOT_RUNNERS = frozenset("pip pip3 pipx brew apt apt-get conda mamba port find fd locate mdfind touch mkdir cp mv rm chmod "
+                        "ln install".split())
+INSTALL_VERBS = frozenset("add install i remove uninstall pip sync lock update upgrade get mod".split())
+
+
+def runs_tests(cmd: str, _depth: int = 0) -> bool:
+    """Does this command line run a test suite? (The verification gate counts these as test runs.)"""
+    for seg in segments(_strip_data_heredocs(cmd or "")):
+        name, args = _words(seg)
+        if not name or name in VIEWERS or name in NOT_RUNNERS:
+            continue
+        if name in SHELLS and _depth < 2:
+            if any(runs_tests(q[1:-1], _depth + 1) for q in QUOTED.findall(seg)):
+                return True
+            continue
+        plain = QUOTED.sub(" ", " ".join(args)).split()
+        verb = next((a for a in plain if not a.startswith("-")), "")
+        if verb in INSTALL_VERBS or (name == "git" and verb != "bisect"):
+            continue
+        if TEST_CMD.search(" ".join([name, *(a for a in plain if not a.startswith("-"))])):   # make -j4 test
+            return True
+    return False
+
+
 def only_viewers(cmd: str) -> bool:
     """Is every simple command in this line a read-only viewer (cat/grep/tail/...)?"""
     names = [n for n, _ in map(_words, segments(_strip_data_heredocs(cmd or ""))) if n]

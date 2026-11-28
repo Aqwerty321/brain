@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import datetime as dt
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -259,13 +260,18 @@ def brain_hooks() -> dict:
         "PreCompact": [{"hooks": [h("pre-compact", 8)]}],
         "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__brain__retain", "hooks": [h("pre-tool", 3)]}],
         "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|WebFetch|WebSearch|mcp__.*", "hooks": [h("post-tool", 3)]}],
+        # a failed call never reaches PostToolUse: failing test runs (non-zero exit) and output the model still saw
+        "PostToolUseFailure": [{"matcher": "Bash|WebFetch|WebSearch|mcp__.*", "hooks": [h("post-tool-failure", 3)]}],
         "Stop": [{"hooks": [h("stop", 6)]}],
         "SessionEnd": [{"hooks": [h("session-end", 3)]}],
     }
 
 
 def cmd_hooks_install(a) -> int:
-    settings = json.loads(CLAUDE_SETTINGS.read_text()) if CLAUDE_SETTINGS.exists() else {}
+    raw = CLAUDE_SETTINGS.read_text() if CLAUDE_SETTINGS.exists() else ""
+    settings = json.loads(raw) if raw else {}
+    m = re.search(r"\n( +)\"", raw)
+    indent = len(m.group(1)) if m else 2   # keep the file's own indentation
     hooks = settings.setdefault("hooks", {})
     changed = []
     for event, entries in brain_hooks().items():
@@ -281,7 +287,7 @@ def cmd_hooks_install(a) -> int:
         shutil.copy2(CLAUDE_SETTINGS, bak)
         print(f"backup: {bak}")
     CLAUDE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-    CLAUDE_SETTINGS.write_text(json.dumps(settings, indent=2) + "\n")
+    CLAUDE_SETTINGS.write_text(json.dumps(settings, indent=indent) + "\n")
     print(f"installed brain hooks for: {', '.join(changed)} (existing non-brain hooks kept)")
     return 0
 

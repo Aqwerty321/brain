@@ -610,8 +610,6 @@ async def hook_pre_compact(data: dict) -> Response:
 
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
-TEST_CMD = re.compile(r"\b(pytest|py\.test|unittest|tox|nox|npm (run )?test|pnpm (run )?test|yarn test|vitest|jest|cargo test|go test|"
-                      r"make (test|check)|ctest|mvn test|gradle test|rspec|phpunit|swift test|bazel test|mix test)\b")
 CODE_FILE = re.compile(r"\.(py|pyi|ts|tsx|js|jsx|go|rs|c|cc|cpp|h|hpp|java|kt|rb|swift|cs|scala|sql|sh)$")
 # a rule or decision whose TITLE (first 80 chars of its first line) is about shipping; matching the whole body pulled in long ADRs that
 # merely mention "push" somewhere
@@ -630,7 +628,7 @@ def _safety_note(kind: str, source: str | None, content: str) -> str:
 async def hook_pre_tool(data: dict) -> Response:
     """Warn-only guardrail: constraints touching the file being edited; deploy/destructive context for Bash; and,
     once, the session-start brief for a session that never got it (an app restart that skipped SessionStart)."""
-    from .shellcmd import risky_command
+    from .shellcmd import risky_command, runs_tests
     tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
     cwd, sid = data.get("cwd"), data.get("session_id")
     if tool.endswith("__retain") and tool.startswith("mcp__brain") and inp.get("content") and data.get("session_id"):
@@ -686,7 +684,7 @@ async def hook_pre_tool(data: dict) -> Response:
                 cur = await conn.execute(
                     "SELECT command, excerpt, last_seen FROM code.failures WHERE repo=%s AND last_seen > now() - interval '12 hours' "
                     "ORDER BY last_seen DESC LIMIT 10", (repo,))
-                fails = [f for f in await cur.fetchall() if TEST_CMD.search(f[0] or "")][:3]
+                fails = [f for f in await cur.fetchall() if runs_tests(f[0] or "")][:3]
                 notes += [f"  failing test run ({str(ts)[:16]}): {' '.join(cmd.split())[:120]} → {' '.join((ex or '').split())[:160]}"
                           for cmd, ex, ts in fails]
         if brief:
@@ -698,10 +696,25 @@ async def hook_pre_tool(data: dict) -> Response:
 
 async def hook_post_tool(data: dict) -> Response:
     """Record evidence use (files read/edited) and failing commands; cheap inserts only."""
+    await _after_tool(data, data.get("tool_response"), failed=False)
+    return Response(status_code=200)
+
+
+async def hook_post_tool_failure(data: dict) -> Response:
+    """A tool call that failed, which PostToolUse never sees: for Bash that is every command that exited non-zero.
+    Payload (Claude Code 2.1.330 schema): tool_name, tool_input, tool_use_id, error (the text the model saw),
+    is_interrupt. A failing test run is still a test run (the verification gate counts it) and its failure is
+    recorded; output the model saw taints the session even when the user interrupted the call."""
+    await _after_tool(data, {"stdout": "", "stderr": data.get("error") or ""}, failed=True,
+                      interrupted=bool(data.get("is_interrupt")))
+    return Response(status_code=200)
+
+
+async def _after_tool(data: dict, resp, failed: bool, interrupted: bool = False) -> None:
     tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
-    resp = data.get("tool_response")
     cwd = data.get("cwd")
     try:
+        from .shellcmd import runs_tests
         from .taint import BROWSER_PANE, taint_source, taint_step
         sid = data.get("session_id")
         if sid and BROWSER_PANE.match(tool):
@@ -721,9 +734,13 @@ async def hook_post_tool(data: dict) -> Response:
                                    (sid, src, str(inp.get("url") or inp.get("query") or inp.get("command")
                                                or [a.get("input", {}).get("url") for a in inp.get("actions") or []
                                                    if isinstance(a, dict) and a.get("name") == "navigate"] or "")[:300]))
+        if interrupted:   # stopped by the user: neither a test result nor a failure
+            return
         repo = await repo_for_path(cwd)
         async with await aconnect() as conn:
             if tool in EDIT_TOOLS | {"Read"} and inp.get("file_path"):
+                if failed:   # a failed Edit changed nothing, a failed Read showed nothing
+                    return
                 fp = inp["file_path"]
                 root = cwd.rstrip("/") + "/" if cwd else ""
                 rel = fp[len(root):] if root and fp.startswith(root) else fp
@@ -732,15 +749,15 @@ async def hook_post_tool(data: dict) -> Response:
                 await conn.execute(
                     "INSERT INTO brain.evidence_use (session_id, item_id, action, path, start_line, end_line) VALUES (%s,%s,%s,%s,%s,%s)",
                     (data.get("session_id"), repo, "read" if tool == "Read" else "edit", rel, start, end))
-            elif tool == "Bash" and repo and TEST_CMD.search(inp.get("command", "")):
+            elif tool == "Bash" and repo and runs_tests(inp.get("command", "")):
                 await conn.execute(
                     "INSERT INTO brain.evidence_use (session_id, item_id, action, path) VALUES (%s,%s,'test',%s)",
                     (data.get("session_id"), repo, inp.get("command", "")[:300]))
             if tool == "Bash" and repo and isinstance(resp, dict):
                 from .shellcmd import failure_excerpt
-                # PostToolUse only sees commands that exited 0, so this catches failing test runs whose status a
-                # pipe hid (`pytest | tail`), judged from the runner's own summary lines
-                tail = failure_excerpt(inp.get("command", ""), f"{resp.get('stdout', '')}\n{resp.get('stderr', '')}")
+                # judged from the runner's own summary lines: a failing run arrives here from PostToolUseFailure
+                # (non-zero exit) or from PostToolUse when a pipe hid its status (`pytest | tail`)
+                tail =failure_excerpt(inp.get("command", ""), f"{resp.get('stdout', '')}\n{resp.get('stderr', '')}")
                 if tail:
                     sig = re.sub(r"\d+", "N", tail)[-300:]
                     await conn.execute(
@@ -750,7 +767,6 @@ async def hook_post_tool(data: dict) -> Response:
                         (repo, sig, inp.get("command", "")[:500], tail))
     except Exception as e:
         log.debug("post_tool: %s", e)
-    return Response(status_code=200)
 
 
 async def hook_stop(data: dict) -> Response:
@@ -817,7 +833,8 @@ async def hook_session_end(data: dict) -> Response:
 
 
 HOOKS = {"session-start": hook_session_start, "pre-compact": hook_pre_compact, "pre-tool": hook_pre_tool,
-         "post-tool": hook_post_tool, "stop": hook_stop, "session-end": hook_session_end}
+         "post-tool": hook_post_tool, "post-tool-failure": hook_post_tool_failure, "stop": hook_stop,
+         "session-end": hook_session_end}
 
 
 @mcp.custom_route("/hooks/{event}", methods=["POST"])
