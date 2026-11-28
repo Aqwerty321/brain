@@ -138,16 +138,28 @@ def run_scip_python(root: Path, slug: str, project: str, files: list[str]) -> tu
 _FENCE = re.compile(r"^```[a-z]*\n(.*?)\n```\n?(.*)$", re.S)
 
 
+NO_DOC = "No documentation available."   # scip-clang's placeholder for an uncommented symbol
+_MD_ESCAPE = re.compile(r"\\([\\`*_{}\[\]()#+\-.!|<>~])")
+
+
+def unescape_markdown(text: str) -> str:
+    """Hover docs arrive as Markdown (`transcript\\_taint`, `&lt;`); a query matches the plain text."""
+    import html
+    return html.unescape(_MD_ESCAPE.sub(r"\1", text))
+
+
 def split_documentation(doc: str) -> tuple[str | None, str | None]:
-    """scip-python hover docs: ```python\\n<decorators+signature>\\n```\\n<docstring>."""
-    if not doc:
+    """scip-python hover docs: ```python\\n<decorators+signature>\\n```\\n<docstring> (Markdown-escaped)."""
+    if not doc or doc.strip() == NO_DOC:
         return None, None
     m = _FENCE.match(doc)
     if not m:
-        return None, doc.strip()[:600] or None
+        return None, unescape_markdown(doc.strip())[:600] or None
     sig_lines = [l for l in m.group(1).splitlines() if not l.lstrip().startswith("@")]
     sig = re.sub(r"\s+", " ", " ".join(sig_lines)).replace("( ", "(").replace(" )", ")").strip()
-    body = m.group(2).strip()
+    body = unescape_markdown(m.group(2).strip())
+    if body == NO_DOC:
+        body = ""
     first_para = re.split(r"\n\s*\n", body, maxsplit=1)[0] if body else ""
     return sig[:400] or None, (re.sub(r"\s+", " ", first_para).strip()[:600] or None)
 

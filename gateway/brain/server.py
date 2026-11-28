@@ -160,12 +160,16 @@ async def recall_candidates(query: str, scope: str, repo: str | None, status: di
         async with await aconnect() as conn:
             for i, h in enumerate(hits):
                 cur = await conn.execute(
-                    "SELECT qualname, kind, path, start_line, end_line, signature, doc FROM code.symbols WHERE repo=%s AND key=%s AND valid_to IS NULL",
+                    "SELECT s.qualname, s.kind, s.path, s.start_line, s.end_line, s.signature, s.doc, "
+                    "(SELECT left(c.text, 4000) FROM code.chunks c WHERE c.repo=s.repo AND c.symbol_key=s.key AND c.valid_to IS NULL "
+                    " ORDER BY c.start_line LIMIT 1) FROM code.symbols s WHERE s.repo=%s AND s.key=%s AND s.valid_to IS NULL",
                     (repo, h.key))
                 row = await cur.fetchone()
                 if row:
-                    q, kind, path, s, e, sig, doc = row
-                    out.append({"layer": "code", "id": f"{path}:{s}-{e}", "text": f"{path} :: {q}\n{sig or ''}\n{doc or ''}",
+                    q, kind, path, s, e, sig, doc, body = row
+                    # the body lets the reranker see the passage that answers the question (best_passage picks it)
+                    out.append({"layer": "code", "id": f"{path}:{s}-{e}",
+                                "text": f"{path} :: {q}\n{sig or ''}\n{doc or ''}\n{body or ''}",
                                 "display": f"{kind} {q}  {path}:{s}-{e}" + (f" — {_short(doc, 120)}" if doc else ""), "rank": i})
         return out
 

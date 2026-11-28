@@ -1,0 +1,26 @@
+{"query": "which recall depth do I get if I don't pass one, and where is that default configured", "expect": ["recall_default", "default is balanced"], "source": "README.md"}
+{"query": "which local model does memory extraction, and why not a bigger one", "expect": ["qwen3.5-9b", "don't fit the ram budget"], "source": "README.md"}
+{"query": "how do I approve or reject memories waiting for review", "expect": ["--approve id", "reject = delete"], "source": "README.md"}
+{"query": "why did code_context return a reference to earlier output instead of the function body", "expect": ["comes back as a reference", "within 10 minutes"], "source": "README.md"}
+{"query": "how do I get a new repo indexed and registered with brain", "expect": ["brain add-repo path", "brain bootstrap [path]"], "source": "README.md"}
+{"query": "why are brain's RAM numbers taken from phys_footprint rather than RSS", "expect": ["does not count mlx model weights", "footprint -p"], "source": "NOTES.md"}
+{"query": "how does oMLX decide whether a model is an embedder or a reranker", "expect": ["routing is by directory name", "must contain embed or rerank"], "source": "NOTES.md"}
+{"query": "what host does Hindsight bind to by default, and what do we pass instead", "expect": ["defaults to 0.0.0.0", "must pass --host 127.0.0.1"], "source": "NOTES.md"}
+{"query": "how much RAM is brain allowed to use at peak and in steady state", "expect": ["peak ≤ 18 gb", "steady ≤ 12 gb"], "source": "NOTES.md"}
+{"query": "why does add-repo register a local MCP entry instead of committing a .mcp.json to the repo", "expect": ["local scope gives the same override", "without touching the repo"], "source": "ROADMAP.md"}
+{"query": "why do heavy jobs only hold off under critical memory pressure instead of waiting for normal", "expect": ["this mac's steady state", "would stall the nightly job"], "source": "ROADMAP.md"}
+{"query": "what time does the nightly maintenance run, and what does it do", "expect": ["nightly launchagent (03:30)", "pg_dump (14 dailies)"], "source": "ROADMAP.md"}
+{"query": "how do I run the eval scripts, and with which python", "expect": ["python -m brain_eval", "eval/brain_eval/"], "source": "EVAL.md"}
+{"query": "why was zerank-2 not picked as the reranker", "expect": ["zerank-2 rejected", "3× the ram"], "source": "EVAL.md"}
+{"query": "why weren't MDEMG's per-query LLM steps like the query classifier ported", "expect": ["they break p95", "claude already writes good queries"], "source": "docs/code-layer.md"}
+{"query": "what signal trains the Hebbian co-activation edges", "expect": ["actually opened or edited", "doesn't reinforce its own mistakes"], "source": "docs/code-layer.md"}
+{"query": "why is the event bus a Postgres table rather than Redis or NATS", "expect": ["no redis or nats", "for update skip locked"], "source": "docs/gateway.md"}
+{"query": "can the edit guardrail stop an edit from happening", "expect": ["warn only, never block"], "source": "docs/gateway.md"}
+{"query": "can content pulled from a web page become a decision or constraint memory automatically", "expect": ["never auto-promoted", "memory poisoning is a real risk"], "source": "docs/agent-capabilities.md"}
+{"query": "when can I trust a span from code_context without re-reading the file", "expect": ["trust spans marked fresh", "re-read stale/moved"], "source": "config/CLAUDE.global.md"}
+{"query": "a new decision replaces an old one, how do I retire the old memory", "expect": ["action='supersede'", "mark the old one superseded"], "source": "config/CLAUDE.global.md"}
+{"query": "what has to happen before I run a release or deploy command", "expect": ["wait for the user's explicit", "state how to roll back"], "source": "skills/release-check/SKILL.md"}
+{"query": "if a session has read web pages, what happens to the memories it retains", "expect": ["tainted sessions are quarantined", "excluded from recall"], "source": "gateway/brain/taint.py"}
+{"query": "will a grep for the word deploy set off the deploy-safety warning", "expect": ["fired on read-only work", "judged by what it would execute"], "source": "gateway/brain/shellcmd.py"}
+{"query": "what keeps two heavy jobs from running at once, and what if the holder crashes", "expect": ["postgres advisory lock", "releases it with its connection"], "source": "gateway/brain/jobs.py"}
+{"query": "at what granularity does the indexer chunk source code", "expect": ["one chunk per function/method/class", "module chunk per file"], "source": "gateway/brain/code/chunker.py"}

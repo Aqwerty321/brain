@@ -13,7 +13,8 @@ from pathlib import Path
 from ..db import connect
 from .mdtree import parse
 
-REPO_DOC_GLOBS = ["README*", "*.md", "docs/**/*.md", "doc/**/*.md", "adr/**/*.md", "**/adr/*.md", "design/**/*.md"]
+REPO_DOC_GLOBS = ["README*", "*.md", "docs/**/*.md", "doc/**/*.md", "adr/**/*.md", "**/adr/*.md", "design/**/*.md",
+                  "config/*.md", "skills/**/*.md", ".claude/skills/**/*.md"]   # rules and skills are documentation too
 EXCLUDE = ["vendor/*", "node_modules/*", "build/*", "dist/*", ".venv/*", "*/node_modules/*", "third_party/*"]
 
 
@@ -163,7 +164,7 @@ def search_nodes(conn, query: str, repo: str | None, k: int = 15) -> list[tuple]
     rank = DOCS_RANK.get(os.getenv("BRAIN_DOCS_RANK", "ts_rank"), DOCS_RANK["ts_rank"])
     return conn.execute(
         f"""SELECT d.id, n.node_id, d.title, n.title, coalesce(n.summary, n.lead), d.rel_path, n.start_line, n.end_line,
-                  {rank} AS r, left(n.text, 1500)
+                  {rank} AS r, left(n.text, 12000)
            FROM docs.nodes n JOIN docs.documents d ON d.id = n.doc_id, to_tsquery('english', %s) q
            WHERE d.valid_to IS NULL AND (d.repo IS NOT DISTINCT FROM %s OR d.repo IS NULL) AND n.tsv @@ q
            ORDER BY r DESC LIMIT %s""", (or_query(query), repo, k)).fetchall()

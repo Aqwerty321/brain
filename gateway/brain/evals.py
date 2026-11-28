@@ -25,10 +25,15 @@ SUITES = ("code", "recall", "docs", "usage")
 def _run(module: str, *args: str, timeout: int = 3600) -> list[dict]:
     r = subprocess.run([sys.executable, "-m", f"brain_eval.{module}", *args], cwd=EVAL_DIR, capture_output=True, text=True,
                        timeout=timeout)
-    lines = [line for line in r.stdout.splitlines() if line.startswith("{")]
-    if r.returncode != 0 or not lines:
+    if r.returncode != 0:
         raise RuntimeError(f"{module} exit {r.returncode}: {(r.stderr or r.stdout).strip()[-400:]}")
-    return [json.loads(line) for line in lines]
+    try:   # one pretty-printed document (eval_code_context) ...
+        return [json.loads(r.stdout)]
+    except json.JSONDecodeError:   # ... or one JSON object per line (recall_bench prints one per config)
+        lines = [line for line in r.stdout.splitlines() if line.startswith("{")]
+        if not lines:
+            raise RuntimeError(f"{module}: no JSON in its output: {r.stdout.strip()[-300:]}") from None
+        return [json.loads(line) for line in lines]
 
 
 def suite_rows(suite: str, label: str = "cli") -> list[dict]:

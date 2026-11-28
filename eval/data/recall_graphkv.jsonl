@@ -1,0 +1,26 @@
+{"query": "what port does the engine listen on and how do I change it", "expect": ["graphkv_port", "listens on 8888"], "source": "README.md"}
+{"query": "what are the commands to compile the C++ server and run the unit tests", "expect": ["ctest --test-dir build", "--target scip_ingest_server"], "source": "README.md"}
+{"query": "the compiler on my machine has no <print> header, can I still build something", "expect": ["graphkv_require_std_print=off", "build the core only"], "source": "README.md"}
+{"query": "how do I build and run the ingest fuzzer", "expect": ["ingest_boundary_fuzzer", "graphkv_build_fuzzers=on"], "source": "README.md"}
+{"query": "do the old GRAPHIFY_ cmake option names still work", "expect": ["still accepted as aliases"], "source": "README.md"}
+{"query": "what happens if I build without Folly", "expect": ["bounded-retire", "local development only"], "source": "README.md"}
+{"query": "how much did the agent field trial cut context tokens", "expect": ["557.98x", "17,678"], "source": "README.md"}
+{"query": "what is the largest SCIP payload the server will accept", "expect": ["250 mib", "262144000"], "source": "README.md"}
+{"query": "is GraphKV meant to be a local LLM server", "expect": ["hardware filter for cloud reasoning", "not a standalone local llm server"], "source": "DESIGN.md"}
+{"query": "can I delete ExpectedCompat.hpp and the mdspan fallback", "expect": ["pure environment debt", "toolchain catches up"], "source": "DESIGN.md"}
+{"query": "why keep the generated protobuf ingest path around", "expect": ["did not remove the escape hatch", "non-default compatibility mode"], "source": "DESIGN.md"}
+{"query": "which sandbox tier is allowed network access for installing dependencies", "expect": ["tier_2_dependency_install", "enabled only for this explicit class"], "source": "docs/EXECUTION_MEMORY_ARCHITECTURE.md"}
+{"query": "does execute_sandbox run commands against my live checkout", "expect": ["temporary snapshot", "write access to the live checkout"], "source": "docs/EXECUTION_MEMORY_ARCHITECTURE.md"}
+{"query": "where are sandbox failure signatures stored", "expect": [".graphkv/failure_memory.jsonl"], "source": "docs/EXECUTION_MEMORY_ARCHITECTURE.md"}
+{"query": "do I need a search_source call before editing if query_context already gave me coordinates", "expect": ["without a mandatory search_source hop", "query_context -> edit_source_code -> execute_sandbox"], "source": "docs/EXECUTION_MEMORY_ARCHITECTURE.md"}
+{"query": "why are long documents kept out of the SCIP graph", "expect": ["parallel content plane", "outside the hot arena"], "source": "docs/DOCUMENT_CONTENT_PLANE_PLAN.md"}
+{"query": "does GraphKV have its own vector database for dense search", "expect": ["does not implement a vector database", "delegated to unum usearch"], "source": "docs/DOCUMENT_CONTENT_PLANE_PLAN.md"}
+{"query": "why are doc bundles NDJSON rather than protobuf", "expect": ["easy to generate and inspect", "protobuf or cbor"], "source": "docs/DOCUMENT_CONTENT_PLANE_PLAN.md"}
+{"query": "what is off-limits inside the fuzz target", "expect": ["no persistent worker threads", "no global mutable state"], "source": "docs/NETWORK_INGESTION_BOUNDARY_PLAN.md"}
+{"query": "can a Drogon callback run the SCIP ingest itself", "expect": ["never call scipingestor::ingest", "detached thread per message"], "source": "docs/NETWORK_INGESTION_BOUNDARY_PLAN.md"}
+{"query": "what was wrong with spawning a thread per inbound message", "expect": ["unbounded concurrency", "poor backpressure"], "source": "docs/NETWORK_INGESTION_BOUNDARY_PLAN.md"}
+{"query": "should a GNN score payloads during ingestion", "expect": ["do not put a gnn", "latency variance"], "source": "docs/NETWORK_INGESTION_BOUNDARY_PLAN.md"}
+{"query": "how big can a JSON control message be", "expect": ["control limit: 64 kib"], "source": "docs/NETWORK_INGESTION_BOUNDARY_PLAN.md"}
+{"query": "should the graphify namespace rename go in the same patch as the ingress work", "expect": ["separate mechanical pass", "obscure behavioral changes"], "source": "docs/NETWORK_INGESTION_BOUNDARY_PLAN.md"}
+{"query": "why does the SCIP reader work out symbol kinds itself instead of trusting the index", "expect": ["derived from the scip descriptor grammar", "often unspecified"], "source": "graphkv_core/scip_reader.py"}
+{"query": "why does stable_key drop the version from SCIP symbol strings", "expect": ["keys survive commits", "stable across commits"], "source": "graphkv_core/scip_reader.py"}
