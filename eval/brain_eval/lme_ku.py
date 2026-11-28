@@ -1,0 +1,112 @@
+"""LongMemEval knowledge-update accuracy through brain's real memory layer (Hindsight extraction with the locked LLM,
+then brain's reranker): when a later session updates a fact, does recall put the NEW value first?
+
+Data: longmemeval_oracle.json (already downloaded for the embedder bake-off), question_type "knowledge-update" (78);
+a seeded sample of N. Each question gets its own scratch Hindsight bank (deleted afterwards) holding only that
+question's evidence sessions, oldest first, each stamped with its session date. Scoring: the gold (updated) answer is
+found among the top-k recalled facts (keyword overlap, as in the extraction bake-off).
+  hindsight   Hindsight's own order
+  rerank      brain's cross-encoder order (what `recall` does)
+  recency     rerank, then the newer of two near-equal facts first (score x (1 + beta * date rank)): the candidate
+              "selected vs superseded" rule for facts, adopted only if it helps here and doesn't hurt the recall sets
+
+  python -m brain_eval.lme_ku --n 20 [--beta 0.15]
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import random
+import time
+
+import httpx
+
+from brain.models import Models
+
+from .bakeoff import LME, RESULTS
+from .llm_bakeoff import HS, answer_hit
+
+SESSION_CHARS = 16000
+
+
+def _ts(date: str) -> str:
+    d, _, rest = date.partition(" (")
+    return d.replace("/", "-") + "T" + (rest.split(") ")[-1] if ") " in rest else "12:00") + ":00Z"
+
+
+def ingest(c: httpx.Client, bank: str, q: dict) -> int:
+    c.delete(f"/v1/default/banks/{bank}")
+    c.put(f"/v1/default/banks/{bank}", json={"name": bank}).raise_for_status()
+    ops = []
+    for date, sess in sorted(zip(q["haystack_dates"], q["haystack_sessions"], strict=True), key=lambda x: x[0]):   # oldest first
+        text = "\n".join(f"{t['role']}: {t['content']}" for t in sess)[:SESSION_CHARS]
+        item = {"content": text, "context": "conversation", "timestamp": _ts(date)}
+        r = c.post(f"/v1/default/banks/{bank}/memories", json={"items": [item], "async": True})
+        r.raise_for_status()
+        ops.append(r.json().get("operation_id"))
+    done, t0 = set(), time.time()
+    while len(done) < len(ops) and time.time() - t0 < 1800:
+        for op in ops:
+            if op not in done and c.get(f"/v1/default/banks/{bank}/operations/{op}").json().get("status") in (
+                    "completed", "failed", "cancelled", "not_found"):
+                done.add(op)
+        time.sleep(3)
+    return len(done)
+
+
+def order(results: list[dict], scores: list[float], beta: float) -> list[dict]:
+    dated = sorted({r.get("mentioned_at") or r.get("occurred_start") or "" for r in results})
+    rank = {d: (i / max(1, len(dated) - 1)) for i, d in enumerate(dated)}
+    keyed = [(s * (1 + beta * rank.get(r.get("mentioned_at") or r.get("occurred_start") or "", 0)), i) for i, (r, s) in
+             enumerate(zip(results, scores, strict=True))]
+    return [results[i] for _, i in sorted(keyed, key=lambda x: -x[0])]
+
+
+async def main_async(a) -> dict:
+    data = [q for q in json.loads(LME.read_text()) if q["question_type"] == "knowledge-update"]
+    sample = random.Random(a.seed).sample(data, min(a.n, len(data)))
+    models = Models()
+    c = httpx.Client(base_url=HS, timeout=180)
+    per = []
+    try:
+        for q in sample:
+            bank = f"lme-ku-{q['question_id'][:12]}"
+            ingest(c, bank, q)
+            res = c.post(f"/v1/default/banks/{bank}/memories/recall", json={"query": q["question"], "max_tokens": 2000}).json()
+            results = res.get("results", [])[:16]
+            texts = [r["text"] for r in results]
+            scores = await models.rerank(q["question"], [t[:800] for t in texts]) if texts else []
+            reranked = [r for _, r in sorted(zip(scores, results, strict=True), key=lambda x: -x[0])]
+            recency = order(results, scores, a.beta)
+            row = {"question": q["question"], "answer": str(q["answer"]), "facts": len(results)}
+            for name, lst in (("hindsight", results), ("rerank", reranked), ("recency", recency)):
+                tops = [r["text"] for r in lst]
+                row[name] = {k: answer_hit(str(q["answer"]), tops[:k]) for k in (1, 3)}
+            row["top3_rerank"] = [r["text"][:160] for r in reranked[:3]]
+            per.append(row)
+            c.delete(f"/v1/default/banks/{bank}")   # scratch eval bank
+            print(json.dumps({k: row[k] for k in ("question", "hindsight", "rerank", "recency")}), flush=True)
+    finally:
+        await models.close()
+    n = len(per) or 1
+    summary = {name: {f"hit@{k}": round(sum(r[name][k] for r in per) / n, 3) for k in (1, 3)}
+               for name in ("hindsight", "rerank", "recency")}
+    out = {"name": f"lme_ku n={len(per)} seed={a.seed} beta={a.beta}", "summary": summary, "per_question": per}
+    RESULTS.mkdir(exist_ok=True)
+    (RESULTS / f"lme_ku_{time.strftime('%Y%m%d-%H%M%S')}.json").write_text(json.dumps(out, indent=1))
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--n", type=int, default=20)
+    ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--beta", type=float, default=0.15)
+    a = ap.parse_args()
+    out = asyncio.run(main_async(a))
+    print(json.dumps({"name": out["name"], "summary": out["summary"]}))
+
+
+if __name__ == "__main__":
+    main()

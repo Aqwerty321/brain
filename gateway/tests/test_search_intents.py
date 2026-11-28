@@ -6,11 +6,14 @@ def test_identifiers():
     assert "Mesh.star" in identifiers("Mesh.star")
     assert "validate_token" in identifiers("where is validate_token used")
     assert identifiers("how do rigs get placed on the canvas") == []
+    assert identifiers("what calls b2CreateGearJoint") == ["b2CreateGearJoint"]           # lowerCamelCase (C, JS)
+    assert identifiers("who uses getElementById here") == ["getElementById"]
 
 
 def test_classify_routes():
     assert classify("What calls `PhysicsSystem.material_added`?") == "callers"
     assert classify("where is `Mesh.star` used") == "callers"
+    assert classify("what calls b2CreateGearJoint") == "callers"
     assert classify("Where is `Simulation.restore` defined?") == "definition"
     assert classify("TrebuchetRig") == "definition"
     assert classify("what would break if I change `Mesh.star`?") == "impact"

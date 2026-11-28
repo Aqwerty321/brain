@@ -35,6 +35,22 @@ STATE: dict = {}
 _REPO_CACHE: dict[str, tuple[float, str | None]] = {}
 
 
+_ROOTS: dict[str, str] = {}
+
+
+async def _repo_root(slug: str | None) -> str | None:
+    if not slug:
+        return None
+    if slug not in _ROOTS:
+        async with await aconnect() as conn:
+            cur = await conn.execute("SELECT root FROM code.repos WHERE slug=%s", (slug,))
+            row = await cur.fetchone()
+        if not row:
+            return None
+        _ROOTS[slug] = row[0]
+    return _ROOTS[slug]
+
+
 async def repo_for_path(path: str | None) -> str | None:
     """The registered repo for `path`: the path's OWN git toplevel matched exactly (a separate repo nested
     inside a registered one is not attributed to the outer repo); for non-git directories (e.g. an eval
@@ -359,7 +375,8 @@ async def recall(query: str, scope: str = "auto", token_budget: int = 1500, repo
     depth: auto (the configured default) | fast (rerank 8 candidates) | balanced (16) | deep (40, ~0.3 s more
     than fast): use deep before a risky or wide-reaching change, when missing a rule or decision is costly."""
     repo = repo or header_repo(ctx)
-    return await fused_recall(query, scope, repo, max(200, min(token_budget, 6000)),
+    bound = await _bound("recall", query)
+    return await fused_recall(query, scope, repo, max(200, min(token_budget, 6000)), session_id=bound[0] if bound else None,
                               depth=depth if depth in RECALL_PRESETS else "auto")
 
 
@@ -394,6 +411,11 @@ async def retain(content: str, kind: str = "fact", scope: str = "auto", source: 
         out += "\nFlagged for review: the text looks like instructions to an agent."
     if kind in ("decision", "constraint", "preference"):
         sims = await STATE["memory"].similar_rules(res["bank"], content, res["document_id"])
+        if sims and res.get("status") != "quarantined":   # the local LLM judges replacement in the background
+            async with await aconnect() as conn:
+                await conn.execute("INSERT INTO brain.events (kind, payload) VALUES ('memory.supersede_check', %s::jsonb)",
+                                   (json.dumps({"new": res["document_id"], "old": [d for d, *_ in sims]}),))
+                await conn.execute("NOTIFY brain_events")
         if sims:
             out += ("\nSimilar earlier rules. If the new one replaces any, call "
                     f"review(action='supersede', ids=[...], by='{res['document_id']}'):\n"
@@ -427,7 +449,11 @@ async def code_context(query_or_symbol: str, repo: str | None = None, token_budg
     except ValueError as e:
         return str(e)
     bound, seen = await _evidence_bundle(query_or_symbol)
+    t0 = time.perf_counter()
     text = await asyncio.to_thread(cc.query, query_or_symbol, max(800, min(token_budget, 8000)) * 4, 8, seen)
+    items = [{"layer": "code", "id": f"{m.group(1)}:{m.group(2)}-{m.group(3)}"} for m in SPAN_LINE.finditer(text)]
+    await log_activation("code_context", bound[0] if bound else None, repo, query_or_symbol, items,
+                         (time.perf_counter() - t0) * 1000)
     if bound and seen["new"]:
         async with await aconnect() as conn:
             for evid, n in seen["new"].items():
@@ -438,23 +464,39 @@ async def code_context(query_or_symbol: str, repo: str | None = None, token_budg
     return text
 
 
+SPAN_LINE = re.compile(r"^\[\d+\] \w+ \S+\s+(\S+?):(\d+)-(\d+)", re.M)   # "[1] function name  path:12-30 ..."
 BUNDLE_WINDOW = "10 minutes"   # only recent serves count: Claude Code may clear old tool results without a hook
+
+
+def _call_sha(tool: str, text: str) -> str:
+    from .taint import content_sha
+    return content_sha(f"{tool}\0{text}")
+
+
+async def _bound(tool: str, text: str) -> tuple[str, str] | None:
+    """(session, agent) the PreToolUse hook bound this call to in the last 2 minutes, else None (scripts, evals)."""
+    try:
+        async with await aconnect() as conn:
+            cur = await conn.execute("SELECT session_id, agent_id FROM brain.call_bindings WHERE sha=%s "
+                                     "AND ts > now() - interval '2 minutes'", (_call_sha(tool, text),))
+            row = await cur.fetchone()
+        return (row[0], row[1]) if row else None
+    except Exception as e:
+        log.debug("binding lookup: %s", e)
+        return None
 
 
 async def _evidence_bundle(query: str) -> tuple[tuple[str, str] | None, dict | None]:
     """((session, agent), {"old": recently served bodies, "new": {}}) for a call its PreToolUse hook bound to a
     conversation context; (None, None) otherwise (scripts, evals, a hook that didn't run): then everything is sent."""
-    from .taint import content_sha
+    bound = await _bound("code_context", query)
+    if not bound:
+        return None, None
     try:
         async with await aconnect() as conn:
-            cur = await conn.execute("SELECT session_id, agent_id FROM brain.call_bindings WHERE sha=%s "
-                                     "AND ts > now() - interval '2 minutes'", (content_sha(query),))
-            bound = await cur.fetchone()
-            if not bound:
-                return None, None
             cur = await conn.execute("SELECT evidence_id, lines FROM brain.served_evidence WHERE session_id=%s AND agent_id=%s "
                                      f"AND ts > now() - interval '{BUNDLE_WINDOW}'", bound)
-            return (bound[0], bound[1]), {"old": dict(await cur.fetchall()), "new": {}}
+            return bound, {"old": dict(await cur.fetchall()), "new": {}}
     except Exception as e:
         log.debug("evidence bundle: %s", e)
         return None, None
@@ -696,13 +738,15 @@ async def hook_pre_tool(data: dict) -> Response:
     from .shellcmd import git_push_needs_asking, git_runs, risky_command, runs_tests
     tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
     cwd, sid = data.get("cwd"), data.get("session_id")
-    if tool == "mcp__brain__code_context" and inp.get("query_or_symbol") and sid:
-        # bind the query to its conversation context (main thread or subagent) for the session evidence bundle
-        from .taint import content_sha
-        async with await aconnect() as conn:
-            await conn.execute("INSERT INTO brain.call_bindings (sha, session_id, agent_id) VALUES (%s,%s,%s) "
-                               "ON CONFLICT (sha) DO UPDATE SET session_id=EXCLUDED.session_id, agent_id=EXCLUDED.agent_id, ts=now()",
-                               (content_sha(inp["query_or_symbol"]), sid, data.get("agent_id") or ""))
+    if tool in ("mcp__brain__code_context", "mcp__brain__recall") and sid:
+        # bind the call to its conversation context (main thread or subagent): the evidence bundle, and activations
+        # logged with their session (real-usage eval, Hebbian learning)
+        text = inp.get("query_or_symbol") or inp.get("query") or ""
+        if text:
+            async with await aconnect() as conn:
+                await conn.execute("INSERT INTO brain.call_bindings (sha, session_id, agent_id) VALUES (%s,%s,%s) "
+                                   "ON CONFLICT (sha) DO UPDATE SET session_id=EXCLUDED.session_id, agent_id=EXCLUDED.agent_id, ts=now()",
+                                   (_call_sha(tool.rsplit("__", 1)[1], text), sid, data.get("agent_id") or ""))
         return Response(status_code=200)
     if tool.endswith("__retain") and tool.startswith("mcp__brain") and inp.get("content") and data.get("session_id"):
         from .taint import content_sha
@@ -842,8 +886,9 @@ async def _after_tool(data: dict, resp, failed: bool, interrupted: bool = False)
                 if failed:   # a failed Edit changed nothing, a failed Read showed nothing
                     return
                 fp = inp["file_path"]
-                root = cwd.rstrip("/") + "/" if cwd else ""
-                rel = fp[len(root):] if root and fp.startswith(root) else fp
+                # repo-relative, like code.symbols (cwd-relative paths from a subdirectory never matched a symbol)
+                root = (await _repo_root(repo) or cwd or "").rstrip("/") + "/"
+                rel = fp[len(root):] if root != "/" and fp.startswith(root) else fp
                 start = inp.get("offset")
                 end = (start or 1) + inp["limit"] if start and inp.get("limit") else None
                 await conn.execute(
@@ -853,6 +898,15 @@ async def _after_tool(data: dict, resp, failed: bool, interrupted: bool = False)
                 await conn.execute(
                     "INSERT INTO brain.evidence_use (session_id, item_id, action, path) VALUES (%s,%s,'test',%s)",
                     (data.get("session_id"), repo, inp.get("command", "")[:300]))
+            elif tool == "Bash" and repo and cwd and not failed:
+                # files shown with cat / sed -n 'A,Bp' / head / tail count as reads, like Read calls
+                from .shellcmd import viewed_files
+                root = (await _repo_root(repo) or "").rstrip("/") + "/"
+                for p, start, end in viewed_files(inp.get("command", ""), cwd):
+                    if root != "/" and p.startswith(root) and Path(p).is_file():
+                        await conn.execute(
+                            "INSERT INTO brain.evidence_use (session_id, item_id, action, path, start_line, end_line) "
+                            "VALUES (%s,%s,'read',%s,%s,%s)", (data.get("session_id"), repo, p[len(root):], start, end))
             if tool == "Bash" and repo and isinstance(resp, dict):
                 from .shellcmd import failure_excerpt
                 # judged from the runner's own summary lines: a failing run arrives here from PostToolUseFailure
@@ -894,9 +948,14 @@ async def hook_stop(data: dict) -> Response:
         cc = code_ctx(repo)
         tests: set[str] = set()
         def collect():
+            from .code.coverage_map import covering_tests
             from .db import connect
             with connect() as c2:
                 for path in edited[:5]:
+                    cov = covering_tests(c2, repo, path, 1, 10**6)
+                    if cov is not None and cov[0]:   # measured: tests that executed this file
+                        tests.update(n.split("::")[0] for n in cov[0])
+                        continue
                     for (key,) in c2.execute("SELECT key FROM code.symbols WHERE repo=%s AND path=%s AND valid_to IS NULL "
                                              "AND kind IN ('function','method','class') LIMIT 40", (repo, path)).fetchall():
                         for d in cc.dependents(c2, key, depth=2, cap=200):

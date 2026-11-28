@@ -45,7 +45,9 @@ HOTSPOT_RE = re.compile(r"\b(largest|biggest|longest|most[- ](called|used|refere
 SCOPE_RE = re.compile(r"\b(?:in|under|within)\s+[`'\"]?([\w./-]*[./][\w./-]*)")
 TEST_PATH_SQL = r"(^|/)(tests?|testing)/|(^|/)test_[^/]*$|_test\.\w+$|\.(spec|test)\.\w+$"
 DEFINITION_RE = re.compile(r"\b(where\s+(is|are)\s+.+?\s+defined|definition\s+of|defined)\b", re.I)
-IDENT = re.compile(r"`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)|\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[a-z0-9]+_[a-z0-9_]+|[A-Z][A-Z0-9_]{3,})\b")
+# backticked, dotted, CamelCase, lowerCamelCase (b2CreateGearJoint, getElementById: most C/JS names), snake_case, CONSTANT
+IDENT = re.compile(r"`([^`]+)`|([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)|\b([A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|"
+                   r"[a-z][a-z0-9]*[A-Z][A-Za-z0-9]*|[a-z0-9]+_[a-z0-9_]+|[A-Z][A-Z0-9_]{3,})\b")
 FILE_LINE = re.compile(r"([\w./-]+\.\w{1,5}):(\d+)")
 
 
@@ -392,7 +394,18 @@ class CodeContext:
                 (self.slug, f"file:{row[3]}")).fetchall()
             if cc:
                 out.append("  usually changes together with (git): " + ", ".join(f"{p} ({n}×)" for p, _w, n in cc))
-            if tests:
+            from .coverage_map import covering_tests
+            cov = covering_tests(conn, self.slug, row[3], row[4], row[5], self.root)
+            if cov is not None:   # measured: the tests that actually executed its lines
+                nodes, note = cov
+                tfiles = sorted({n.split("::")[0] for n in nodes})
+                out.append(f"  tests that execute it ({len(nodes)} in {len(tfiles)} files; {note}):")
+                out += [f"    {n}" for n in nodes[:12]] + (["    …"] if len(nodes) > 12 else [])
+                if nodes:
+                    out.append("  run: pytest -q " + " ".join((nodes if len(nodes) <= 15 else tfiles)[:30]))
+                if tests:
+                    out.append(f"  (the call graph names {len(tests)} tests that reference it)")
+            elif tests:
                 node_ids = sorted({f"{t[3]}::{t[1].replace('.', '::')}" for t in tests})
                 tfiles = sorted({t[3] for t in tests})
                 out.append(f"  tests exercising it ({len(node_ids)} in {len(tfiles)} files):")

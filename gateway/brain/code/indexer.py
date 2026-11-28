@@ -67,7 +67,9 @@ def repo_slug(root: Path) -> str:
     return re.sub(r"[^a-z0-9._-]+", "-", root.name.lower()).strip("-")
 
 
-def discover_files(root: Path, exclude: list[str]) -> list[str]:
+def discover_files(root: Path, exclude: list[str], include_dirs: tuple[str, ...] | list[str] = ()) -> list[str]:
+    """Code and config files to index. `include_dirs` re-admits directories EXCLUDE_DIRS would skip (a vendored fork
+    the repo keeps editing)."""
     if _git(root, "rev-parse", "--is-inside-work-tree").strip() == "true":
         tracked = _git(root, "ls-files", "-z").split("\0")
         untracked = _git(root, "ls-files", "-z", "--others", "--exclude-standard").split("\0")
@@ -78,7 +80,8 @@ def discover_files(root: Path, exclude: list[str]) -> list[str]:
     out = []
     for p in sorted(candidates):
         parts = p.split("/")
-        if any(seg in EXCLUDE_DIRS for seg in parts[:-1]) or any(fnmatch.fnmatch(p, pat) for pat in exclude):
+        forked = any(p.startswith(d.rstrip("/") + "/") for d in include_dirs)
+        if (not forked and any(seg in EXCLUDE_DIRS for seg in parts[:-1])) or any(fnmatch.fnmatch(p, pat) for pat in exclude):
             continue
         ext = Path(p).suffix.lower()
         if ext in CODE_EXT or ext in CONFIG_EXT:
@@ -176,14 +179,18 @@ def index_repo(root: Path, slug: str | None = None, exclude: list[str] | None = 
     root = root.resolve()
     slug = slug or repo_slug(root)
     with connect() as conn:  # never silently re-point an existing slug at a different directory
-        row = conn.execute("SELECT root FROM code.repos WHERE slug=%s", (slug,)).fetchone()
+        row = conn.execute("SELECT root, settings FROM code.repos WHERE slug=%s", (slug,)).fetchone()
     if row and Path(row[0]).resolve() != root and not allow_move:
         raise ValueError(f"slug {slug!r} is registered for {row[0]}, not {root}; pass allow_move=True to move it")
     exclude = exclude if exclude is not None else DEFAULT_EXCLUDE
     rep = IndexReport(slug)
     t0 = time.perf_counter()
 
-    files = discover_files(root, exclude)
+    from .clang import forked_dirs
+    # a vendored fork the repo keeps editing is first-party code; settings.index_include_dirs overrides the detection
+    forks = (row[1] or {}).get("index_include_dirs") if row and row[1] else None
+    forks = {d: 0 for d in forks} if forks is not None else forked_dirs(root)
+    files = discover_files(root, exclude, tuple(forks))
     texts = {}
     for p in files:
         try:
@@ -201,6 +208,17 @@ def index_repo(root: Path, slug: str | None = None, exclude: list[str] | None = 
         indexers["python"] = ver
         keep = set(texts)
         graph = read_graph(scip_path, include=lambda p: p in keep, project=slug)
+    c_files = [p for p in texts if CODE_EXT.get(Path(p).suffix.lower()) in ("c", "cpp")]
+    if c_files:
+        from .clang import merge_graphs, run_scip_clang
+        try:
+            cpath, cver = run_scip_clang(root, slug, c_files)
+            indexers["c/c++"] = cver + (f"; forks: {', '.join(forks)}" if forks else "")
+            keep_c = set(texts)
+            cgraph = read_graph(cpath, include=lambda p: p in keep_c, project=slug)
+            graph = cgraph if graph is None else merge_graphs(graph, cgraph)
+        except Exception as e:   # C/C++ is additive: the Python graph still indexes
+            indexers["c/c++"] = f"failed: {e}"[:300]
     rep.seconds["scip"] = round(time.perf_counter() - t, 2)
 
     head = _git(root, "rev-parse", "HEAD").strip() or None

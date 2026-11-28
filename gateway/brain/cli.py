@@ -136,6 +136,14 @@ def cmd_review(a) -> int:
             print("(dry run: nothing changed)")
         return 0
 
+    if a.accept_proposal or a.dismiss_proposal:
+        from .supersede import resolve
+        for pid in a.accept_proposal or []:
+            print(resolve(pid, True))
+        for pid in a.dismiss_proposal or []:
+            print(resolve(pid, False))
+        return 0
+
     async def run():
         m = Memory()
         try:
@@ -159,6 +167,15 @@ def cmd_review(a) -> int:
                     tag = status + (f" taint:{','.join(taint)}" if taint else "") + (" FLAGGED" if flags else "")
                     print(f"{doc}  [{tag}] {bank:22s} {kind:11s} {str(ts)[:16]}  {content.replace(chr(10), ' ')[:140]}")
                 print("\napprove: brain review --approve <id> ... | reject (deletes): brain review --reject <id> ...")
+                from .db import aconnect as _ac
+                async with await _ac() as conn:
+                    cur = await conn.execute("SELECT id, summary FROM brain.proposals WHERE status='open' AND kind='supersede' ORDER BY id")
+                    props = await cur.fetchall()
+                if props:
+                    print("\nopen supersede proposals (the new memory replaces the old one):")
+                    for pid, summary in props:
+                        print(f"  #{pid}  {summary}")
+                    print("  apply: brain review --accept-proposal N ... | close: brain review --dismiss-proposal N ...")
                 from .db import aconnect
                 async with await aconnect() as conn:
                     cur = await conn.execute(
@@ -270,7 +287,7 @@ def brain_hooks() -> dict:
     return {
         "SessionStart": [{"hooks": [h("session-start", 5)]}],
         "PreCompact": [{"hooks": [h("pre-compact", 8)]}],
-        "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__brain__retain|mcp__brain__code_context",
+        "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__brain__retain|mcp__brain__code_context|mcp__brain__recall",
                         "hooks": [h("pre-tool", 3)]}],
         "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|WebFetch|WebSearch|mcp__.*", "hooks": [h("post-tool", 3)]}],
         # a failed call never reaches PostToolUse: failing test runs (non-zero exit) and output the model still saw
@@ -471,6 +488,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("remove-repo"); s.add_argument("slug")
     s = sub.add_parser("reindex"); s.add_argument("slug")
     s = sub.add_parser("review"); s.add_argument("--approve", nargs="*"); s.add_argument("--reject", nargs="*")
+    s.add_argument("--accept-proposal", type=int, nargs="*", help="apply supersede proposals (by number)")
+    s.add_argument("--dismiss-proposal", type=int, nargs="*", help="close supersede proposals without applying them")
     s.add_argument("--retaint", action="store_true",
                    help="re-check session-derived memories (provisional and quarantined) against the current taint rules and their "
                         "transcripts: newly found untrusted reads quarantine; quarantined ones now clean go back to provisional")
@@ -496,9 +515,18 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("backup", help="export the Markdown mirror (git) + pg_dump (14 dailies)")
     s.add_argument("--restore-test", action="store_true", help="restore the newest dump into a scratch database and compare")
     sub.add_parser("nightly", help="reindex, prune, auto-promote, mirror, backup")
-    s = sub.add_parser("eval", help="run evals: code (real code_context pipeline on the code set)")
-    s.add_argument("suite", nargs="?", default="code", choices=["code"])
+    s = sub.add_parser("docs-summarize", help="one-line LLM summaries for long doc sections (local model)")
+    s.add_argument("--doc", help="doc id, path or title fragment")
+    s.add_argument("--repo", help="every indexed doc of this repo")
+    s = sub.add_parser("coverage-map", help="map tests to the lines they execute (runs the repo's tests under coverage)")
+    s.add_argument("slug")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--enable", action="store_true", help="opt the repo in (nightly refreshes it weekly), then build")
+    g.add_argument("--disable", action="store_true", help="opt the repo out")
+    s = sub.add_parser("eval", help="run evals on the real pipeline: code | recall | docs | usage | all")
+    s.add_argument("suite", nargs="?", default="code", choices=["code", "recall", "docs", "usage", "all"])
     s.add_argument("--label", default="cli")
+    s.add_argument("--record", action="store_true", help="append the results to EVAL.md's self-eval table")
     s = sub.add_parser("rebuild", help="recreate indexes from mirror + repos into BRAIN_PG_DSN (test on a scratch DB)")
     s.add_argument("--scratch", action="store_true", help="target the brain_scratch database")
     for planned in ["index-doc"]:
@@ -512,19 +540,15 @@ def main(argv: list[str] | None = None) -> int:
         bootstrap(Path(a.path).expanduser(), slug=a.slug, backfill=not a.no_backfill, dry_run=a.dry_run)
         return 0
     if a.cmd == "eval":
-        r = subprocess.run([sys.executable, "-m", "brain_eval.eval_code_context", "--label", a.label],
-                           cwd=Path.home() / "brain/eval", capture_output=True, text=True)
-        if r.returncode != 0:
-            print(r.stderr[-2000:], file=sys.stderr)
-            return r.returncode
-        d = json.loads(r.stdout)
-        m = d["metrics"]
-        print(f"{d['name']}: recall@10 {m['all']['recall@10']:.3f}  nDCG@10 {m['all']['ndcg@10']:.3f}  MRR {m['all']['mrr']:.3f}  "
-              f"route {d['route_accuracy']:.2f}  p50 {d['latency_ms_p50']} ms  p95 {d['latency_ms_p95']} ms")
-        for t in ("symbol", "callers", "locate", "handled"):
-            if t in m:
-                print(f"  {t:8s} recall@10 {m[t]['recall@10']:.3f}  nDCG@10 {m[t]['ndcg@10']:.3f}  (n={m[t]['n']})")
-        return 0
+        from .evals import SUITES, run
+        from .jobs import lease
+        with lease("eval", wait_s=600, who="cli"):
+            rows = run(list(SUITES) if a.suite == "all" else [a.suite], a.label, a.record)
+        for r in rows:
+            print(f"{r['suite']:7s} {r['set']}: {r['result']}  ({r['latency']} ms)")
+        if a.record:
+            print("recorded in EVAL.md")
+        return 0 if not any(r["result"].startswith("FAILED") for r in rows) else 1
     if a.cmd == "rebuild":
         import os
         if a.scratch:

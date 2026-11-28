@@ -115,3 +115,14 @@ def test_git_invocations_are_judged_by_what_runs():
             "git log origin/main..HEAD", "grep -n 'git push origin main' notes.md"]
     assert [c for c in asks if not git_push_needs_asking(c)] == []
     assert [c for c in fine if git_push_needs_asking(c)] == []
+
+
+def test_files_a_command_shows_count_as_reads():
+    from brain.shellcmd import viewed_files as v
+    cwd = "/r/gateway"
+    assert v("sed -n '120,140p' brain/server.py", cwd) == [("/r/gateway/brain/server.py", 120, 140)]
+    assert v("cd .. && sed -n 5p ROADMAP.md && head -n 40 a.py", cwd) == [("/r/ROADMAP.md", 5, 5), ("/r/a.py", None, None)]
+    assert v("cd ~ && cat notes.md", cwd)[0][0].endswith("/notes.md") and not v("cd ~ && cat notes.md", cwd)[0][0].startswith("/r/")
+    assert v("cd $D && cat x.py", cwd) == []                    # unknown directory: relative paths skipped
+    assert v("cat > t.py <<'EOF'\nx\nEOF", cwd) == []          # a write, not a read
+    assert v("sed -i 's/a/b/' x.py", cwd) == [] and v("grep -n foo x.py", cwd) == [] and v("cat src/*.py", cwd) == []

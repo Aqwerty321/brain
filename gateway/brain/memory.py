@@ -180,6 +180,8 @@ class Memory:
                 "WHERE document_id = ANY(%s) AND status IN ('provisional','approved') RETURNING document_id",
                 (new_id, by, old_ids))
             done = [r[0] for r in await cur.fetchall()]
+            await conn.execute("UPDATE brain.proposals SET status='accepted', resolved_at=now(), resolved_by=%s WHERE kind='supersede' "
+                               "AND status='open' AND evidence->>'new'=%s AND evidence->>'old' = ANY(%s)", (by, new_id, old_ids))
         return f"marked superseded by {new_id}: {', '.join(done) or 'nothing (unknown ids or already superseded/rejected)'}"
 
     async def pending(self, limit: int = 30) -> list[tuple]:

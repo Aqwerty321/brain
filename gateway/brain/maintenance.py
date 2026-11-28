@@ -199,6 +199,36 @@ def nightly() -> dict:
             ("brain.call_bindings", "1 day"), ("brain.served_evidence", "1 day"), ("brain.guardrail_hits", "7 days")))
     out["mirror"] = export_mirror()
     out["backup"] = pg_backup()
+    try:   # one-line summaries for long doc sections (search + doc_tree), longest docs first, capped per night
+        from .docs.summarize import summarise_pending
+        with lease("docs-summarize", wait_s=600, pressure_wait_s=1800, who="nightly"):
+            out["docs_summarised"] = summarise_pending()
+    except Exception as e:
+        out.setdefault("errors", []).append(f"docs summaries: {e}")
+    with connect() as conn:   # opted-in repos: refresh the coverage map weekly
+        due = [r[0] for r in conn.execute(
+            "SELECT r.slug FROM code.repos r LEFT JOIN code.cov_runs c ON c.repo = r.slug WHERE (r.settings->>'coverage_map')::boolean "
+            "AND (c.ran_at IS NULL OR c.ran_at < now() - interval '7 days') ORDER BY r.slug")]
+    for slug in due:
+        try:
+            from .code.coverage_map import build
+            with lease(f"coverage:{slug}", wait_s=600, pressure_wait_s=1800, who="nightly"):
+                out.setdefault("coverage_map", {})[slug] = {k: v for k, v in build(slug).items() if k != "repo"}
+        except Exception as e:
+            out.setdefault("errors", []).append(f"coverage map {slug}: {e}")
+    with connect() as conn:   # weekly self-eval: one EVAL.md row per suite and set
+        last_eval = conn.execute("SELECT updated_at > now() - interval '7 days' FROM brain.kv WHERE k='selfeval'").fetchone()
+    if not (last_eval and last_eval[0]):
+        try:
+            from .evals import SUITES, run as run_evals
+            with lease("eval", wait_s=600, pressure_wait_s=1800, who="nightly"):
+                rows = run_evals(list(SUITES), "weekly", do_record=True)
+            out["selfeval"] = [f"{r['suite']} {r['set']}: {r['result']}" for r in rows]
+            with connect() as conn:
+                conn.execute("INSERT INTO brain.kv (k, v) VALUES ('selfeval', %s::jsonb) ON CONFLICT (k) DO UPDATE SET v=EXCLUDED.v, "
+                             "updated_at=now()", (json.dumps(out["selfeval"]),))
+        except Exception as e:
+            out.setdefault("errors", []).append(f"self-eval: {e}")
     with connect() as conn:   # weekly: prove the newest dump restores
         last = conn.execute("SELECT updated_at > now() - interval '7 days' FROM brain.kv WHERE k='restore_test'").fetchone()
     if not (last and last[0]):

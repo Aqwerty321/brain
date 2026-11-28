@@ -177,7 +177,7 @@ def retain_backfill(item: dict, repo: str | None) -> bool:
     return bool(_aio.run(go()).get("stored"))
 
 
-HEAVY_EVENTS = {"session.ended", "backfill.retain"}
+HEAVY_EVENTS = {"session.ended", "backfill.retain", "docs.summarize", "memory.supersede_check"}
 MAX_ATTEMPTS = {"session.ended": 40, "backfill.retain": 40}  # ~20 min of retries at the 30 s poll (Hindsight may be restarting)
 
 
@@ -199,6 +199,12 @@ def process_events(conn) -> int:
             elif kind == "backfill.retain":
                 row = conn.execute("SELECT scope FROM brain.events WHERE id=%s", (eid,)).fetchone()
                 retain_backfill(payload, row[0])
+            elif kind == "memory.supersede_check":
+                from .supersede import check
+                check(payload["new"], payload.get("old") or [])
+            elif kind == "docs.summarize":
+                from .docs.summarize import summarise_doc
+                summarise_doc(int(payload["doc_id"]))
             elif kind == "session.ended":
                 row = conn.execute("SELECT scope, session_id FROM brain.events WHERE id=%s", (eid,)).fetchone()
                 retain_session(payload, row[0], row[1])

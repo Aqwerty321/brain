@@ -44,6 +44,10 @@ def index_file(path: Path, repo: str | None = None, rel: str | None = None) -> t
                            setweight(to_tsvector('english', %s), 'A') || setweight(to_tsvector('english', left(%s, 20000)), 'B'))""",
                 [(doc_id, n.node_id, n.parent, n.level, n.title[:300], n.start_line, n.end_line, n.subtree_end, n.text, n.lead,
                   f"{title} {n.title}", n.text) for n in nodes])
+        if cur:   # sections whose text did not change keep their LLM summary (expensive to regenerate)
+            conn.execute("UPDATE docs.nodes n SET summary = o.summary, tsv = n.tsv || setweight(to_tsvector('english', o.summary), 'A') "
+                         "FROM docs.nodes o WHERE n.doc_id = %s AND o.doc_id = %s AND o.summary IS NOT NULL AND md5(o.text) = md5(n.text)",
+                         (doc_id, cur[0]))
     return doc_id, True
 
 
@@ -93,12 +97,16 @@ def render_tree(doc: str, repo: str | None = None, max_chars: int = 6000) -> str
         doc_id, path, rel, title, drepo, nlines = d
         rows = conn.execute("SELECT node_id, parent, level, title, start_line, subtree_end, coalesce(summary, lead) "
                             "FROM docs.nodes WHERE doc_id=%s ORDER BY start_line", (doc_id,)).fetchall()
+        from .summarize import queue_if_missing
+        queued = queue_if_missing(conn, doc_id)   # on demand: summaries for the long sections arrive in the background
     depth: dict[str, int] = {}
     out = [f"doc {doc_id}: {title}  ({rel or path}, {nlines} lines, {len(rows)} nodes) — read a node with doc_read('{doc_id}:<node_id>')"]
     for nid, parent, level, t, s, e, summ in rows:
         depth[nid] = depth.get(parent, -1) + 1 if parent else 0
         line = f"{'  ' * depth[nid]}{nid} {t}  [L{s}-{e}]" + (f" — {summ[:160]}" if summ else "")
         out.append(line)
+    if queued:
+        out.append("(one-line summaries of the long sections are being written in the background; ask again later)")
     text = "\n".join(out)
     return text if len(text) <= max_chars else text[:max_chars].rsplit("\n", 1)[0] + "\n… (tree truncated)"
 

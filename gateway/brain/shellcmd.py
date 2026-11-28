@@ -255,6 +255,64 @@ def git_push_needs_asking(cmd: str) -> bool:
     return False
 
 
+VIEW_READERS = frozenset("cat bat less more head tail sed nl".split())
+SED_PRINT = re.compile(r"^(\d+)(?:,(\d+))?p$")
+
+
+def viewed_files(cmd: str, cwd: str) -> list[tuple[str, int | None, int | None]]:
+    """Files this command line shows (cat, head, tail, nl, bat, less, `sed -n 'A,Bp'`): [(absolute path, start, end)],
+    following `cd` within the line. Read evidence for Bash, the way Read calls are. Globs, variables and redirections
+    are skipped; `sed -i` edits rather than shows."""
+    out: list[tuple[str, int | None, int | None]] = []
+    here: str | None = cwd
+    for seg in segments(_strip_data_heredocs(cmd or "")):
+        name, args = _words(seg)
+        words = [a.strip("'\"") for a in args]
+        if name == "cd" and words:
+            target = os.path.expanduser(words[0])
+            # an unresolvable target ($VAR, a glob) leaves the directory unknown: relative paths are then skipped
+            here = None if here is None or any(ch in target for ch in "$*?") else os.path.normpath(os.path.join(here, target))
+            continue
+        if name not in VIEW_READERS:
+            continue
+        start = end = None
+        files: list[str] = []
+        script_seen = name != "sed"
+        skip_next = False
+        for w in words:
+            if skip_next:
+                skip_next = False
+                continue
+            if name == "sed" and (w in ("-i", "--in-place") or w.startswith("-i")):
+                files = []
+                break
+            if w in (">", ">>", "<", "2>", "&>", "2>>"):   # the next word is a redirection target, not a file shown
+                skip_next = True
+                continue
+            if (w in ("-n", "-c") and name in ("head", "tail")) or (w == "-e" and name == "sed"):
+                skip_next = name != "sed"
+                if name == "sed":
+                    script_seen = False
+                continue
+            if w.startswith("-") or w.isdigit() or w.startswith(("<", ">", "2>", "&")):
+                continue
+            if not script_seen:
+                script_seen = True
+                m = SED_PRINT.match(w)
+                if m:
+                    start = int(m.group(1))
+                    end = int(m.group(2) or m.group(1))
+                continue
+            if any(ch in w for ch in "*?$|<>{}"):
+                continue
+            files.append(w)
+        for f in files[:5]:
+            f = os.path.expanduser(f)
+            if os.path.isabs(f) or here is not None:
+                out.append((os.path.normpath(os.path.join(here or "/", f)), start, end))
+    return out
+
+
 def only_viewers(cmd: str) -> bool:
     """Is every simple command in this line a read-only viewer (cat/grep/tail/...)?"""
     names = [n for n, _ in map(_words, segments(_strip_data_heredocs(cmd or ""))) if n]

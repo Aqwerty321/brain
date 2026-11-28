@@ -172,7 +172,41 @@ def extra_checks() -> list[tuple[str, str, str]]:
     else:
         age_h = (dt.datetime.now().timestamp() - dumps[-1].stat().st_mtime) / 3600
         rows.append(("backup", OK if age_h < 30 else WARN, f"latest {dumps[-1].name} ({age_h:.0f} h old, {len(dumps)} kept)"))
-    rows += _restore_row() + _jobs_row() + _mcp_row()
+    rows += _restore_row() + _jobs_row() + _mcp_row() + _plugins_row()
+    return rows
+
+
+TRIM_AFTER_DAYS = 30   # a plugin layer still unused this long after install doesn't earn its always-on tokens
+
+
+def _plugins_row() -> list[tuple[str, str, str]]:
+    """Use of user-installed plugin layers (Claude Code's own pluginUsage counters), judged TRIM_AFTER_DAYS after
+    install: a layer nobody used by then is a candidate to uninstall (`claude plugin uninstall <name>`)."""
+    import datetime as dt
+    try:
+        usage = json.loads((HOME / ".claude.json").read_text()).get("pluginUsage", {})
+        installed = json.loads((HOME / ".claude/plugins/installed_plugins.json").read_text()).get("plugins", {})
+    except Exception as e:
+        return [("plugins", WARN, f"cannot read: {e}")]
+    now = dt.datetime.now(dt.timezone.utc)
+    rows = []
+    by_market: dict[str, list[tuple[str, int, float]]] = {}
+    for name, entries in installed.items():
+        e = entries[0] if isinstance(entries, list) and entries else entries
+        if not isinstance(e, dict) or e.get("scope") != "user" or not e.get("installedAt"):
+            continue
+        age = (now - dt.datetime.fromisoformat(e["installedAt"].replace("Z", "+00:00"))).days
+        by_market.setdefault(name.split("@")[-1], []).append((name.split("@")[0], int(usage.get(name, {}).get("usageCount", 0)), age))
+    for market, layers in sorted(by_market.items()):
+        age = max(a for _, _, a in layers)
+        unused = [n for n, u, a in layers if u == 0 and a >= TRIM_AFTER_DAYS]
+        note = (f"{len(layers)} layers, {sum(u for _, u, _ in layers)} uses in {age} d ("
+                + ", ".join(f"{n} {u}" for n, u, _ in sorted(layers)) + ")")
+        if unused:
+            note += f"; unused after {TRIM_AFTER_DAYS} d: {', '.join(unused)} (consider `claude plugin uninstall <layer>@{market}`)"
+        elif age < TRIM_AFTER_DAYS:
+            note += f"; trim check in {TRIM_AFTER_DAYS - age} d"
+        rows.append((f"plugins:{market}", WARN if unused else OK, note))
     return rows
 
 
