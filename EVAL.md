@@ -285,3 +285,13 @@ collected ran no measured line in that run, e.g. skipped); 32,560 executed lines
 ran them. The repo's own `branch = true` setting stores arcs, which the map reads as well as line bits. The working
 tree is unchanged by the run (checked with git status before/after).
 
+## Self-eval (automatic: `brain eval all --record`, weekly in the nightly job)
+
+| Date | Suite | Set | Result | p50 / p95 ms |
+|---|---|---|---|---|
+| 2026-11-28 | code | eval-stratakinesis 153 q | recall@10 0.935 · nDCG@10 0.852 · MRR 0.825 · route 1.00 | 123.9 / 532.0 |
+| 2026-11-28 | recall | brain 26 q (balanced) | hit@1 0.46 · hit@3 0.65 · MRR 0.59 · ceiling 0.92 | 429 / 455 |
+| 2026-11-28 | recall | graphkv 26 q (balanced) | hit@1 0.77 · hit@3 0.85 · MRR 0.81 · ceiling 1.00 | 414 / 431 |
+| 2026-11-28 | recall | stratakinesis 27 q (balanced) | hit@1 0.81 · hit@3 0.89 · MRR 0.86 · ceiling 0.96 | 415 / 426 |
+| 2026-11-28 | docs | eval-stratakinesis 41 q | hit@1 0.61 · hit@3 0.78 · MRR 0.72 (summaries ablation: MRR 0.71, 113/375 summarised) | 1.9 / - |
+| 2026-11-28 | usage | last 7 d, 3 of 3 retrievals judgeable | used@1 0.00 · used@3 0.00 · used@any 0.00 · MRR 0.00, 3 misses | - |

@@ -201,3 +201,12 @@ Source: a subagent read ~30 files via `gh api`, read-only. Its findings were ver
 - **Eval sets for brain and graphkv were written by a subagent** that read the docs and verified every expected
   phrase against its source; it found three retrieval defects (escaped docstrings, a 1,500-char docs window, brain's
   config/skill docs not indexed), fixed the same day (EVAL.md).
+- **Installed with the user's OK (2026-11-28):** gitleaks 8.30.1 and rust-analyzer (Homebrew); pypdfium2, pytest-cov,
+  tree-sitter and tree-sitter-language-pack 1.28 (brain's venv). The language pack downloads a grammar the first time it
+  is asked to parse that language (it fetched Rust once that way during the trial), so brain only parses languages
+  already in its cache, `~/brain/var/treesitter` (14 grammars, 62 MB; moved there because ~/Library/Caches can be
+  purged): indexing stays offline. rust-analyzer runs with `CARGO_NET_OFFLINE=true`; a crate whose dependencies aren't
+  in the local cargo registry (stratakinesis' rapier spike) can't be analysed and falls to tree-sitter definitions.
+- **Hindsight keeps a deleted bank's queued operations.** Recreating a bank under the same name picked ~95 of them back
+  up; cancel them first (`DELETE /v1/default/banks/{bank}/operations/{op}`), as `lme_ku.drop_bank` does.
+
