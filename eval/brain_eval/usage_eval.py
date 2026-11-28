@@ -52,7 +52,7 @@ def collect(days: int, window_min: int) -> list[dict]:
         doc_paths = {str(i): p for i, p in conn.execute("SELECT id, rel_path FROM docs.documents WHERE rel_path IS NOT NULL")}
         acts = conn.execute(
             "SELECT id, ts, session_id, tool, repo, query, items FROM brain.activations WHERE session_id IS NOT NULL "
-            "AND ts > now() - make_interval(days => %s) ORDER BY ts", (days,)).fetchall()
+            "AND session_id NOT LIKE 'pytest-%%' AND ts > now() - make_interval(days => %s) ORDER BY ts", (days,)).fetchall()
         for aid, ts, sid, tool, repo, query, items in acts:
             used = {r[0] for r in conn.execute(
                 "SELECT DISTINCT path FROM brain.evidence_use WHERE session_id=%s AND action IN ('read','edit') "

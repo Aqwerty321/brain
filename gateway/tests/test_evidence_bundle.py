@@ -21,6 +21,7 @@ def sid():
     with connect() as c:
         c.execute("DELETE FROM brain.served_evidence WHERE session_id=%s", (s,))
         c.execute("DELETE FROM brain.call_bindings WHERE session_id=%s", (s,))
+        c.execute("DELETE FROM brain.activations WHERE session_id=%s OR (session_id IS NULL AND query=%s)", (s, Q))
         c.execute("DELETE FROM brain.session_state WHERE session_id=%s", (s,))
 
 
