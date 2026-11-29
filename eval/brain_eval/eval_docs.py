@@ -3,6 +3,7 @@
 Set: eval/data/docs_<repo>.jsonl from gen_docs_queries (ground truth "<doc_id>:<node_id>"). Scores docs.search_nodes
 (the recall docs arm) hit@1/3/5 and MRR. `--summaries` also scores the same search with each node's LLM summary
 added to its title weight (A) at query time, to decide whether summaries belong in the index or only in doc_tree.
+(The index itself carries summaries at weight C since 2026-11-29, EVAL.md; `--summaries` adds them again at A.)
 
   python -m brain_eval.eval_docs --repo eval-stratakinesis [--summaries]
 """

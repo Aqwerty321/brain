@@ -222,6 +222,12 @@ Source: a subagent read ~30 files via `gh api`, read-only. Its findings were ver
   Recall now asks for `include.source_facts` (unlimited) and an observation takes the worst status of its sources
   (`server.memory_status`). Hindsight's own reflect reads the whole bank, quarantined facts included, so `reflect`
   is brain's now: the same governed recall, then the local LLM.
+- **Hindsight embeds a recall query with an instruction in front** (`HINDSIGHT_API_EMBEDDINGS_QUERY_PREFIX`, set in
+  `scripts/run-hindsight.sh` because it needs a literal newline), so a plain embedding of the query is another vector
+  (cosine 0.915). brain's `memory_query` instruction reproduces it bit for bit, and `tests/test_query_vector.py` pins
+  the two (and the model and dims) together: change one, change both.
+- **oMLX runs concurrent embedding requests one after another**: two single-query requests at once take 112 ms, one
+  request carrying both 66 ms. Share or batch a vector rather than firing requests in parallel.
 - **The LongMemEval eval reads the S set** (`longmemeval_s_cleaned.json`, about 50 sessions per question, most of them
   unrelated), not the oracle file its first docstring named: hence 10-15 minutes of extraction per question. Its first
   scorer (keyword overlap) counted "every two weeks" as the answer "every week"; the local LLM judges each fact now.

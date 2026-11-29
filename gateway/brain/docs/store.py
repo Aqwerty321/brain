@@ -57,7 +57,7 @@ def index_file(path: Path, repo: str | None = None, rel: str | None = None) -> t
                 [(doc_id, n.node_id, n.parent, n.level, n.title[:300], n.start_line, n.end_line, n.subtree_end, n.text, n.lead,
                   f"{title} {n.title}", n.text) for n in nodes])
         if cur:   # sections whose text did not change keep their LLM summary (expensive to regenerate)
-            conn.execute("UPDATE docs.nodes n SET summary = o.summary, tsv = n.tsv || setweight(to_tsvector('english', o.summary), 'A') "
+            conn.execute("UPDATE docs.nodes n SET summary = o.summary, tsv = n.tsv || setweight(to_tsvector('english', o.summary), 'C') "
                          "FROM docs.nodes o WHERE n.doc_id = %s AND o.doc_id = %s AND o.summary IS NOT NULL AND md5(o.text) = md5(n.text)",
                          (doc_id, cur[0]))
     return doc_id, True

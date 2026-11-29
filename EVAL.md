@@ -354,6 +354,51 @@ per-bank recall 186 ms p50 inside the fused pipeline (145 ms alone), the arms 21
 
 Scratch banks: the eval's first cleanup cancelled nothing; the leftovers and the sweep are in NOTES.md.
 
+## Recall latency: one query embedding per recall; doc summaries at weight C (2026-11-29)
+
+**Where the memory arms' time went.** Hindsight's trace (`trace: true`, the brain set's 26 queries, repo bank): 132 ms
+of server time, 101–103 ms of it the query embedding; retrieval 13 ms, the entity list 5 ms, source facts 3 ms, date
+extraction 0.1 ms. One query embedding takes 55–76 ms on oMLX, which runs concurrent requests one after another (two
+at once: 112 ms; one request with both: 66 ms). `recall` searches two banks (repo + global), so it paid for the same
+embedding twice, in a queue.
+
+**Fix.** brain embeds the memory query once (instruction `memory_query`, the same text Hindsight's launch script puts
+in front of a query, so brain's vector equals Hindsight's bit for bit) and passes it to both banks; Hindsight's HTTP
+recall takes `query_embedding` on brain's vendored patch (PATCHES.md H1; its engine already took one for
+consolidation). Recall also stops asking for Hindsight's entity list (`include.entities: null`), which brain never
+reads. 158 bank recalls (every recall-set query, both banks) return identical result lists with and without the
+vector. A test pins brain's instruction, model and dims to Hindsight's launch config; a vector Hindsight refuses is
+dropped and the recall retried; `BRAIN_RECALL_SHARED_VECTOR=0` turns it off. Quality is identical on and off:
+
+| Set | p50 off → on | p95 off → on |
+|---|---|---|
+| brain 26 q | 458–462 → 391–396 ms | 475–481 → 415–424 ms |
+| graphkv 26 q | 435 → 368–370 ms | 456–460 → 381–389 ms |
+| stratakinesis 27 q | 428–430 → 392–406 ms | 457–464 → 415–432 ms |
+
+Stage split on (brain set): arms 216 → 138 ms (the one embedding 96 ms; each bank's Hindsight recall 186 → 37 ms);
+rerank 238 ms, unchanged. Live through the gateway, warm: 438 ms (arms 158, rerank 260). Balanced was chosen at a
+p50 of 409 ms (2026-11-23).
+
+**Doc summaries: weight C.** The nightly job of 2026-11-29 summarised doc sections for the first time (300), and the
+self-eval after it had graphkv's recall set down (MRR 0.811 → 0.72; 0.671 once its remaining sections were summarised).
+Summaries had joined the docs index at the title's weight (A), chosen on the docs eval, whose questions come from the
+model that writes the summaries. The same index with the summary at each weight:
+
+| MRR | none | A (was) | B | C | D |
+|---|---|---|---|---|---|
+| graphkv recall 26 q | 0.811 | 0.671 | 0.773 | 0.811 | 0.811 |
+| brain recall 26 q (ceiling) | 0.599 (0.923) | 0.610 (0.962) | 0.599 (0.962) | 0.599 (0.962) | 0.599 (0.923) |
+| stratakinesis recall 27 q | 0.873 | 0.860 | 0.873 | 0.873 | 0.873 |
+| docs eval-stratakinesis 41 q | 0.570 | 0.702 | 0.631 | 0.633 | 0.592 |
+
+**Decision (2026-11-29): weight C** (migration 0012 rebuilt the 442 summarised sections; `docs/summarize.py` and
+`docs/store.py` write C). No recall set loses anything against no summaries, the brain set keeps the ceiling gain
+(one more question reachable), and the docs eval keeps about half its gain. Against A the brain set gives back one
+hit@1 (0.50 → 0.46, MRR 0.610 → 0.599), and stratakinesis gets back the recency gain A had cancelled (hit@3 0.89 →
+0.93). Coverage is still partial (brain 56 of 132 sections, stratakinesis 163 of 384); the weekly self-eval re-checks
+once the nightly job has summarised the rest.
+
 ## Self-eval (automatic: `brain eval all --record`, weekly in the nightly job)
 
 | Date | Suite | Set | Result | p50 / p95 ms |
@@ -366,3 +411,9 @@ Scratch banks: the eval's first cleanup cancelled nothing; the leftovers and the
 | 2026-11-28 | usage | last 7 d, 3 of 3 retrievals judgeable | used@1 0.00 · used@3 0.00 · used@any 0.00 · MRR 0.00, 3 misses | - |
 | 2026-11-28 | lme-ku | LongMemEval-S knowledge-update, 7 q (keyword-scored: overcounts, see "LongMemEval knowledge-update") | hindsight hit@1 0.29 hit@3 0.43 · rerank hit@1 0.43 hit@3 0.86 · recency hit@1 0.71 hit@3 0.86 | - |
 | 2026-11-29 | lme-ku | LongMemEval-S knowledge-update, 8 q (~50 sessions each, user turns; LLM-judged; recency beta 0.15, rescored with recall's rule) | hindsight hit@1 0.25 hit@3 0.50 · rerank hit@1 0.38 hit@3 0.88 · recency hit@1 0.75 hit@3 0.88 | - |
+| 2026-11-29 | code | eval-stratakinesis 153 q | recall@10 0.935 · nDCG@10 0.852 · MRR 0.825 · route 1.00 | 174.9 / 742.0 |
+| 2026-11-29 | recall | brain 26 q (balanced) | hit@1 0.50 · hit@3 0.73 · MRR 0.61 · ceiling 0.96 | 566 / 589 |
+| 2026-11-29 | recall | graphkv 26 q (balanced) | hit@1 0.65 · hit@3 0.81 · MRR 0.72 · ceiling 1.00 | 548 / 565 |
+| 2026-11-29 | recall | stratakinesis 27 q (balanced) | hit@1 0.81 · hit@3 0.89 · MRR 0.86 · ceiling 0.96 | 558 / 584 |
+| 2026-11-29 | docs | eval-stratakinesis 41 q | hit@1 0.58 · hit@3 0.78 · MRR 0.70 | 2.0 / - |
+| 2026-11-29 | usage | last 7 d, 6 of 7 retrievals judgeable | used@1 0.50 · used@3 0.50 · used@any 0.50 · MRR 0.50, 3 misses | - |

@@ -53,8 +53,9 @@ def summarise_doc(doc_id: int, workers: int = 3, limit: int = 400) -> int:
     with ThreadPoolExecutor(max_workers=workers) as ex:
         done = list(ex.map(lambda n: (n[0], _summarise(row[0], n[1], n[2])), nodes))
     with connect() as conn, conn.cursor() as cur:
-        # the summary joins the title weight of the search index: on the docs eval it lifted MRR 0.57 -> 0.72 (EVAL.md)
-        cur.executemany("UPDATE docs.nodes SET summary=%s, tsv = tsv || setweight(to_tsvector('english', %s), 'A') "
+        # the summary joins the search index at weight C: at the title's weight (A) it lifted the docs eval (MRR 0.57 ->
+        # 0.72) but cost the graphkv recall set 0.811 -> 0.671; C costs no recall set anything (EVAL.md)
+        cur.executemany("UPDATE docs.nodes SET summary=%s, tsv = tsv || setweight(to_tsvector('english', %s), 'C') "
                         "WHERE id=%s AND summary IS NULL", [(s, s, i) for i, s in done if s])
     log.info("summarised %d sections of doc %s", len(done), doc_id)
     return len(done)

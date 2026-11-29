@@ -28,7 +28,7 @@ def test_recall_traces_each_observation_to_its_source_documents():
     m.http = httpx.AsyncClient(base_url="http://hindsight.test", transport=httpx.MockTransport(handler))
     m._banks = {"b"}
     res = asyncio.run(m.recall("b", "q"))
-    assert sent["body"]["include"] == {"source_facts": {"max_tokens": -1}}   # never truncated: every source is traced
+    assert sent["body"]["include"] == {"source_facts": {"max_tokens": -1}, "entities": None}   # every source traced
     assert "source_documents" not in res[0]
     assert res[1]["source_documents"] == ["brain-bad", "brain-ok"] and res[1]["sources_unresolved"] == 1
 
@@ -50,7 +50,7 @@ def test_an_observation_takes_the_worst_status_of_its_sources():
 
 
 class _Mem:
-    async def recall(self, bank, query, max_tokens=3000):
+    async def recall(self, bank, query, max_tokens=3000, query_vector=None):
         return [{"id": "f1", "type": "world", "document_id": "brain-ok", "text": CLEAN, "mentioned_at": "2026-11-20T10:00:00Z"},
                 {"id": "o1", "type": "observation", "document_id": None, "text": POISON, "source_fact_ids": ["f2"],
                  "source_documents": ["brain-bad"], "sources_unresolved": 0, "mentioned_at": "2026-11-28T10:00:00Z"}]

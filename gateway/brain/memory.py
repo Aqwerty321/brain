@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import uuid
 
 import httpx
 
 from .db import aconnect
 from .redact import mostly_secret, redact
+
+log = logging.getLogger("brain.memory")
 
 HINDSIGHT = "http://127.0.0.1:8888"
 KINDS = ("fact", "decision", "preference", "observation", "constraint", "state")
@@ -94,14 +97,24 @@ class Memory:
                 "taint": taint or []}
 
     # ------------------------------------------------------------------ read path
-    async def recall(self, bank: str, query: str, max_tokens: int = 4096, budget: str = "mid") -> list[dict]:
+    async def recall(self, bank: str, query: str, max_tokens: int = 4096, budget: str = "mid",
+                     query_vector: list[float] | None = None) -> list[dict]:
         """Hindsight recall. An observation (Hindsight's consolidation of several facts) has no document of its own, so
         it gets `source_documents`, the brain documents of the facts it was built from, and `sources_unresolved`:
-        quarantine, rejection and supersession reach observations through these (server.memory_status)."""
+        quarantine, rejection and supersession reach observations through these (server.memory_status).
+        `query_vector`: the query's memory-side embedding when the caller already has it (one per recall, shared by
+        the banks; PATCHES.md H1). A vector Hindsight refuses is dropped and Hindsight embeds the query itself."""
         await self.ensure_bank(bank)
-        r = await self.http.post(f"/v1/default/banks/{bank}/memories/recall",
-                                 json={"query": query, "max_tokens": max_tokens, "budget": budget,
-                                       "include": {"source_facts": {"max_tokens": -1}}})   # -1: never truncated
+        body = {"query": query, "max_tokens": max_tokens, "budget": budget,
+                "include": {"source_facts": {"max_tokens": -1},   # -1: never truncated
+                            "entities": None}}                     # Hindsight's entity list: brain never reads it
+        if query_vector is not None:
+            body["query_embedding"] = query_vector
+        r = await self.http.post(f"/v1/default/banks/{bank}/memories/recall", json=body)
+        if query_vector is not None and r.status_code in (400, 422):   # another dimension, an unpatched build
+            log.warning("Hindsight refused the query vector (%s): it embeds the query itself", r.status_code)
+            del body["query_embedding"]
+            r = await self.http.post(f"/v1/default/banks/{bank}/memories/recall", json=body)
         r.raise_for_status()
         data = r.json()
         facts = data.get("source_facts") or {}

@@ -12,7 +12,7 @@ Q = "pytest probe: verification gate stop hook asks for tests"
 
 
 class _DownMemory:
-    async def recall(self, bank, query, max_tokens=3000):
+    async def recall(self, bank, query, max_tokens=3000, query_vector=None):
         raise httpx.ConnectError("hindsight unreachable")
 
     async def statuses(self, docs):

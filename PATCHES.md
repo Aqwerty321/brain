@@ -19,3 +19,9 @@ Known upstream issue found (not yet patched): `compiler_diagnostics` does not pa
 | # | Commit | What | Why | Eval delta | Status |
 |---|---|---|---|---|---|
 | O1 | `261dfb76` (branch `brain/rerank-batch`) | Qwen3-Reranker: score all docs in one right-padded batch (shared-prefix KV tiled) | Reranking dominated `code_context` latency | 1.1–1.2× faster only (compute-bound); 0.6B bf16 scores drift ≤ 0.087, top-10 order changed on 18/40 queries | **Reverted** (patch rule: no meaningful gain + unstable rankings). Checkout is back on `main`; the branch is kept for the record |
+
+## hindsight (vectorize-io/hindsight) — branch `brain/recall-query-embedding`, base `main@62a03bfc9`
+
+| # | Commit | What | Why | Eval delta | Rebase notes |
+|---|---|---|---|---|---|
+| H1 | `adc28dcdb` | HTTP recall accepts `query_embedding` (the query-side vector of `query`) and passes it to the engine's existing `_query_embedding`; a vector of the wrong dimension is a 400 | brain recalls one query over two banks: Hindsight embedded it once per bank, and oMLX runs concurrent embeddings one after another | recall p50 −22…−71 ms on the three recall sets (arms 216 → 138 ms); result lists identical on 158 bank recalls (EVAL.md 2026-11-29) | One field and one keyword argument in `api/http.py`. If lost, brain's vector is ignored (an unknown field) or refused (brain retries without it): only the speed-up goes. |

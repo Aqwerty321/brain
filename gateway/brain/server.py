@@ -154,6 +154,22 @@ def memory_status(c: dict, statuses: dict[str, str]) -> str:
     return "provisional" if "provisional" in live else "approved"
 
 
+async def memory_query_vector(query: str) -> list[float] | None:
+    """The memory arms' query vector, embedded once per recall. Hindsight would embed the same text once per bank, and
+    the embedding server runs those one after another (two banks: ~112 ms of a ~216 ms arm stage). It equals
+    Hindsight's own vector bit for bit only while config/models.json's `memory_query` instruction, model and dims match
+    the Hindsight launch config (tests/test_query_vector.py checks). None (embedder down, a stub, or switched off with
+    BRAIN_RECALL_SHARED_VECTOR=0): Hindsight embeds."""
+    if os.getenv("BRAIN_RECALL_SHARED_VECTOR", "1") == "0":
+        return None
+    models = STATE.get("models")
+    try:
+        return (await models.embed_query(query, "memory_query")).tolist()
+    except Exception as e:
+        log.warning("memory query embedding failed, Hindsight embeds the query: %s", e)
+        return None
+
+
 async def recall_candidates(query: str, scope: str, repo: str | None, status: dict[str, str] | None = None,
                             memory_only: bool = False) -> list[dict]:
     """Run the memory / code / docs arms in parallel; candidates carry their per-arm rank. An arm that fails is
@@ -161,10 +177,11 @@ async def recall_candidates(query: str, scope: str, repo: str | None, status: di
     status = {} if status is None else status
     mem: Memory = STATE["memory"]
     cands: list[dict] = []
+    vector = asyncio.create_task(memory_query_vector(query))   # one embedding for every bank's arm
 
     async def mem_arm(bank: str):
         try:
-            res = await mem.recall(bank, query, max_tokens=3000)
+            res = await mem.recall(bank, query, max_tokens=3000, query_vector=await vector)
         except Exception as e:  # memory layer down -> degrade, never fail the call, but say so
             log.warning("recall %s failed: %s", bank, e)
             status[f"memory {bank}"] = f"{type(e).__name__} {str(e)[:60]}".strip()
@@ -179,8 +196,9 @@ async def recall_candidates(query: str, scope: str, repo: str | None, status: di
             return []
         try:
             cc = code_ctx(repo)
-            # no inner rerank (recall reranks ONCE) and no dense sub-arm: Hindsight is already embedding the
-            # query on the same GPU; code_context remains the full dense+rerank code tool
+            # no inner rerank (recall reranks ONCE) and no dense sub-arm: a code vector would be a second embedding
+            # (another instruction) on the GPU the memory arms' one is using; code_context remains the full
+            # dense+rerank code tool
             intent, hits = await asyncio.to_thread(cc.rank, query, 15, False, False)
         except Exception as e:
             log.warning("code arm failed: %s", e)
