@@ -111,6 +111,7 @@ All forks stay on upstream `main` until a patch is needed; patches go on `brain/
 - **`jinaai/jina-code-embeddings-1.5b` is CC-BY-NC-4.0** (non-commercial) and has no MLX conversion. It needs a conversion and your OK on the license.
 - `zerank-2` HF metadata says apache-2.0. The model card text still needs reading before adoption (as you asked).
 - Extraction-LLM candidates current as of Nov 2026: `gemma-4-12B-it-qat-4bit`, `Qwen3.5-9B-4bit`, `Qwen3-14B-4bit`.
+- **Bake-off losers moved to the Trash (2026-12-05, the user's request), about 31 GB:** gemma4-12b-it-qat-4bit, qwen3-14b-4bit, qwen3-embed-0.6b-8bit, qwen3-embed-8b-4bit-dwq, qwen3-rerank-0.6b-4bit, qwen3-rerank-0.6b-8bit, qwen3-rerank-4b-8bit, zerank2-rerank-8bit. Their oMLX settings were dropped. `~/brain/models` now holds only the three locked models. To re-run a bake-off: `scripts/fetch_models.py <name>` re-downloads a candidate. qwen3-rerank-0.6b-8bit was brain's own conversion: rebuild it from `models-ref/Qwen3-Reranker-0.6B`, which is kept because the locked bf16 reranker is converted from it.
 - **Budget tension:** 4B-8bit embedder + 4B-8bit reranker ≈ 8.6 GB of weights. With Postgres + Hindsight + gateway, steady state will likely be ~10–11 GB, at or above the 10 GB cap, and a 12B-4bit LLM (~7 GB) would push the peak past 16 GB. The bake-off measures real RSS. The likely outcome is a 0.6B reranker or a 9B-class LLM; I'll show the trade-off table.
 
 ## Claude Code integration (checked 2026-11-22, Claude Code 2.1.311)
