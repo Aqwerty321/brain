@@ -11,7 +11,7 @@ Claude Code ──MCP http://127.0.0.1:7777/mcp──► brain-gateway (8 tools 
                  banks global + repo-<slug>   SCIP graph, chunks, BM25,     markdown section trees,
                  facts/decisions/prefs        vectors, Hebbian links        node search; Claude walks
                        └──────────── Postgres 18 + pgvector (:5432, SCRAM, per-service roles) ──┘
-                                    oMLX (:8000): embedder + reranker (pinned), extraction LLM (on demand)
+                                    oMLX (:8000): embedder + reranker + extraction LLM, all on demand
                                     mirror/ (git, Markdown) + backups/ (pg_dump ×14) = source of truth
 ```
 
@@ -19,8 +19,8 @@ Claude Code ──MCP http://127.0.0.1:7777/mcp──► brain-gateway (8 tools 
 
 | Role | Model | Resident |
 |---|---|---|
-| Embedder | Qwen3-Embedding-4B 8-bit, Matryoshka 1024 dims (code chunks, memories, queries) | pinned, 4.2 GB |
-| Reranker | Qwen3-Reranker-0.6B bf16 (converted from the official checkpoint; recipe verified against transformers) | pinned, 1.3 GB |
+| Embedder | Qwen3-Embedding-4B 8-bit, Matryoshka 1024 dims (code chunks, memories, queries) | on demand, 10 min idle unload, 4.2 GB |
+| Reranker | Qwen3-Reranker-0.6B bf16 (converted from the official checkpoint; recipe verified against transformers) | on demand, 10 min idle unload, 1.3 GB |
 | Extraction LLM | Qwen3.5-9B 4-bit, thinking off, schema-enforced JSON (won the bake-off on Hindsight's real retain pipeline; the 14B and Gemma-4-12B don't fit the RAM budget) | on demand, 5 min idle unload, 5.6 GB |
 
 Measured (EVAL.md):
@@ -31,7 +31,8 @@ Measured (EVAL.md):
   - deep: p50 602 ms, hit@1 0.85.
 
   The default is **balanced** (the user's choice; `recall_default` in `config/brain.json`), and `recall(depth=…)` overrides it per call.
-- **RAM** (physical footprint, GiB): 8.2 steady and 17.1 at peak (sum of lifetime peaks), against budgets of 12 steady and 18 peak.
+- **RAM** (physical footprint, GiB): 1.9 idle (no model loaded), 8.2 while searching and 17.1 at peak (sum of lifetime peaks), against budgets of 12 steady and 18 peak.
+- **Cold start:** the embedder and reranker unload after 10 idle minutes (since 2026-12-05, the user's choice). The first search after that pays the load: recall 1.9 s instead of 0.43 s (EVAL.md).
 
 ## Tools (MCP `brain`)
 

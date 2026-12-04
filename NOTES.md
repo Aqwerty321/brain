@@ -31,6 +31,8 @@ All forks stay on upstream `main` until a patch is needed; patches go on `brain/
 - **zerank-2** is `Qwen3ForCausalLM`. oMLX would score it with the Qwen3-Reranker template; whether that matches zerank's own template is unverified, so expect a mismatch until checked.
 - **The embedder adds no query instruction.** The gateway must prepend `Instruct: …\nQuery: ` for Qwen3-Embedding queries. `dimensions` does Matryoshka truncation and renormalizes.
 - Phone-home paths: a GitHub update check and an omlx.ai preset refresh (both admin-UI only), plus benchmark upload (user action only). `--headless` disables the admin UI. CORS defaults to `*`; we set `[]`.
+- **Pin and idle unload are per-model settings** in `omlx-base/model_settings.json` (`is_pinned`, `ttl_seconds`). The server reads them at start, so a change written from outside needs an oMLX restart, and a restart unloads everything. The TTL checker skips pinned models and models with active requests. Since 2026-12-05 nothing is pinned: embedder and reranker 600 s, LLMs 300 s.
+- **The gateway caches query embeddings** (an LRU of 2,048 in `Models`). Repeating a query skips the embedder, so a cold-start measurement needs a query not asked since the gateway started.
 - Side effect: on startup oMLX writes `~/.omlx/bin/omlx-cluster-python` (a symlink shim), even with a custom base path.
 - Metal working-set cap is 17.8 GB by default (`iogpu.wired_limit_mb` unset). Our oMLX ceiling is 16 GB (raised from 14 on 2026-11-22 when the user raised the peak budget to 18 GB), still below it, so no sysctl change is needed.
 

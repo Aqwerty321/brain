@@ -453,8 +453,9 @@ def put(mid, **kw):
         setattr(s, k, v)
     m.set_settings(mid, s)
     print('  oMLX settings', mid, kw)
-put({a.embedder!r}, is_pinned=True, model_type_override='embedding')
-put({a.reranker!r}, is_pinned=True, model_type_override='reranker')
+# on demand (the user, 2026-12-05): loaded by the first request, unloaded after --retrieval-ttl idle seconds
+put({a.embedder!r}, is_pinned=False, ttl_seconds={a.retrieval_ttl}, model_type_override='embedding')
+put({a.reranker!r}, is_pinned=False, ttl_seconds={a.retrieval_ttl}, model_type_override='reranker')
 for llm in {llms!r}:
     put(llm, is_pinned=False, ttl_seconds={a.llm_ttl}, enable_thinking=False,
         turboquant_kv_enabled={bool(a.turboquant)}, **({{'turboquant_kv_scheme': 'turboquant', 'turboquant_kv_bits': 4}} if {bool(a.turboquant)} else {{}}))
@@ -463,7 +464,7 @@ for llm in {llms!r}:
                        env={**os.environ, "OMLX_BASE_PATH": str(home / "brain/omlx-base")})
     print(r.stdout.strip() or r.stderr.strip()[-800:])
     subprocess.run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/com.brain.omlx"], capture_output=True)
-    print("restarted oMLX (pinned models preload on start)")
+    print("restarted oMLX (models load on first use)")
     # Hindsight reads hindsight.env only at start: restart it too, once oMLX answers again (it embeds on start-up)
     import time
     import httpx
@@ -508,6 +509,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--embedder", required=True); s.add_argument("--dims", type=int, default=1024)
     s.add_argument("--reranker", required=True); s.add_argument("--rerank-chars", type=int, default=800)
     s.add_argument("--llm"); s.add_argument("--other-llms", nargs="*"); s.add_argument("--llm-ttl", type=int, default=300)
+    s.add_argument("--retrieval-ttl", type=int, default=600, help="idle seconds before the embedder and reranker unload")
     s.add_argument("--turboquant", action="store_true", help="TurboQuant 4-bit KV cache for the LLMs")
     sub.add_parser("mcp-install")
     s = sub.add_parser("hooks-install"); s.add_argument("--dry-run", action="store_true")

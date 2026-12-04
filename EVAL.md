@@ -399,6 +399,22 @@ hit@1 (0.50 → 0.46, MRR 0.610 → 0.599), and stratakinesis gets back the rece
 0.93). Coverage is still partial (brain 56 of 132 sections, stratakinesis 163 of 384); the weekly self-eval re-checks
 once the nightly job has summarised the rest.
 
+## Retrieval models on demand (2026-12-05)
+
+The user's choice: the embedder and reranker are no longer pinned. oMLX loads them on the first request and unloads each after 10 idle minutes (`ttl_seconds` 600; `brain lock-models --retrieval-ttl`). The extraction LLM keeps its 5-minute unload.
+
+Measured on the brain repo through the MCP gateway, with an uncached query and oMLX just restarted:
+
+| State | Stack footprint | recall (balanced) | code_context |
+|---|---|---|---|
+| Models unloaded (idle) | 1.9 GB | 1,931 ms (arms 1,145, rerank 768) | 0.96 s |
+| Models loaded | 8.0 GB | 428 ms | 0.56 s |
+
+- The cold cost is the load itself: about 1 s for the 4.2 GB embedder and about 0.5 s for the reranker.
+- Every layer still answered on the cold call (memory 60, code 15, docs 12 items), so no request timed out. The model clients allow 60 s.
+- Hooks never call the models, so their 3–8 s timeouts are unaffected.
+- `brain doctor` now picks the peak budget only when an LLM is loaded; the embedder and reranker count as steady.
+
 ## Self-eval (automatic: `brain eval all --record`, weekly in the nightly job)
 
 | Date | Suite | Set | Result | p50 / p95 ms |

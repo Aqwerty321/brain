@@ -334,14 +334,15 @@ def run(verbose: bool = True) -> int:
         rows.append((name, status, ", ".join(notes)))
     for name, st, note in rows:
         print(f"  {name:10s} {st:15s} {note}")
-    # RAM budget: steady unless a non-pinned model (the on-demand extraction LLM) is resident -> peak
+    # RAM budget: steady unless an LLM (the on-demand extraction model) is resident -> peak. The embedder and reranker
+    # are on demand too (10 min idle unload) but count as steady: they are what every recall needs
     loaded, transient = [], []
     try:
         st_json = json.loads(_fetch("http://127.0.0.1:8000/v1/models/status"))
         for m in st_json.get("models", []):
             if m.get("loaded"):
                 loaded.append(m["id"] + ("*" if m.get("pinned") else ""))
-                if not m.get("pinned"):
+                if m.get("engine_type") not in ("embedding", "reranker"):
                     transient.append(m["id"])
     except Exception:
         pass
