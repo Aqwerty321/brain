@@ -35,6 +35,7 @@ All forks stay on upstream `main` until a patch is needed; patches go on `brain/
 - **The gateway caches query embeddings** (an LRU of 2,048 in `Models`). Repeating a query skips the embedder, so a cold-start measurement needs a query not asked since the gateway started.
 - Side effect: on startup oMLX writes `~/.omlx/bin/omlx-cluster-python` (a symlink shim), even with a custom base path.
 - Metal working-set cap is 17.8 GB by default (`iogpu.wired_limit_mb` unset). Our oMLX ceiling is 16 GB (raised from 14 on 2026-11-22 when the user raised the peak budget to 18 GB), still below it, so no sysctl change is needed.
+- **The gateway restarts oMLX when it strands memory** (`brain/omlx_guard.py`, since 2026-12-14). After an unload under concurrent requests oMLX can keep the unloaded model's GPU memory. When oMLX is idle (no requests for 5 min) and its `phys_footprint` exceeds its loaded models' `actual_size` + 2.5 GiB on two checks 2 min apart, the gateway runs `launchctl kickstart -k` under the heavy-job lease, at most once per 30 min. See EVAL.md "oMLX memory guard"; `brain doctor` shows an `omlx-guard` row; tune or disable via `"omlx_guard"` in `config/models.json`.
 
 ## Hindsight (1.2.3)
 

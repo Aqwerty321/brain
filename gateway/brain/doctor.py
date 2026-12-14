@@ -173,6 +173,8 @@ def extra_checks() -> list[tuple[str, str, str]]:
         age_h = (dt.datetime.now().timestamp() - dumps[-1].stat().st_mtime) / 3600
         rows.append(("backup", OK if age_h < 30 else WARN, f"latest {dumps[-1].name} ({age_h:.0f} h old, {len(dumps)} kept)"))
     rows += _restore_row() + _jobs_row() + _mcp_row() + _plugins_row()
+    from .omlx_guard import doctor_row as _omlx_guard_row
+    rows += _omlx_guard_row()
     return rows
 
 
