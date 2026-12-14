@@ -59,9 +59,23 @@ class BM25Index:
         return [(self.ids[i], float(scores[i])) for i in top]
 
     def save(self, path: Path) -> None:
+        import os
+        import threading
         path.parent.mkdir(parents=True, exist_ok=True)
-        sparse.save_npz(path.with_suffix(".npz"), self.W)
-        path.with_suffix(".json").write_text(json.dumps({"vocab": self.vocab, "ids": self.ids}))
+        npz_path = path.with_suffix(".npz")
+        json_path = path.with_suffix(".json")
+        suffix = f".tmp.{os.getpid()}.{threading.get_ident()}"
+        tmp_npz = path.parent / (npz_path.name + suffix)
+        tmp_json = path.parent / (json_path.name + suffix)
+        try:
+            with open(tmp_npz, "wb") as f:
+                sparse.save_npz(f, self.W)
+            tmp_json.write_text(json.dumps({"vocab": self.vocab, "ids": self.ids}))
+            os.replace(tmp_npz, npz_path)
+            os.replace(tmp_json, json_path)
+        finally:
+            tmp_npz.unlink(missing_ok=True)
+            tmp_json.unlink(missing_ok=True)
 
     @classmethod
     def load(cls, path: Path) -> "BM25Index":

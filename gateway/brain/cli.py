@@ -16,10 +16,12 @@ import argparse
 import asyncio
 import datetime as dt
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 GATEWAY_URL = "http://127.0.0.1:7777/mcp"
@@ -88,19 +90,17 @@ def cmd_remove_repo(a) -> int:
 
 
 def cmd_reindex(a) -> int:
-    from .code.indexer import index_repo
+    from .code.sync import synchronize
     from .db import connect
     with connect() as conn:
         row = conn.execute("SELECT root FROM code.repos WHERE slug=%s", (a.slug,)).fetchone()
     if not row:
         print(f"unknown repo {a.slug}")
         return 2
-    index_repo(Path(row[0]), slug=a.slug)
+    res = synchronize(a.slug, Path(row[0]), force=getattr(a, "force", False), include_embeddings=_models_locked())
+    print(f"sync: gen={res.generation} mode={res.sync_mode} rebuilt={res.rebuilt} ({res.latency_ms:.0f} ms)")
     from .docs.store import index_repo_docs
     print("docs:", index_repo_docs(Path(row[0]), a.slug))
-    if _models_locked():
-        from .code.embed import embed_repo
-        embed_repo(a.slug)
     return 0
 
 
@@ -199,10 +199,164 @@ def _token() -> str:
     return secrets()["BRAIN_TOKEN"]
 
 
+CODEX_CONFIG = Path.home() / ".codex/config.toml"
+CODEX_HOOKS = Path.home() / ".codex/hooks.json"
+CODEX_AGENTS = Path.home() / ".codex/AGENTS.md"
+CODEX_SKILLS = Path.home() / ".codex/skills"
+AGY_CONFIG_DIR = Path.home() / ".gemini/config"
+AGY_PLUGIN_DIR = AGY_CONFIG_DIR / "plugins/brain"
+COPILOT_MCP = Path.home() / ".copilot/mcp-config.json"
+
+
+def _codex_install_mcp() -> bool:
+    """Update [mcp_servers.brain] in ~/.codex/config.toml when ~/.codex exists."""
+    if not CODEX_CONFIG.parent.exists():
+        return True
+    block = (
+        f"[mcp_servers.brain]\n"
+        f'url = "{GATEWAY_URL}"\n\n'
+        f"[mcp_servers.brain.http_headers]\n"
+        f'Authorization = "Bearer {_token()}"\n'
+    )
+    raw = CODEX_CONFIG.read_text() if CODEX_CONFIG.exists() else ""
+    if "[mcp_servers.brain]" in raw:
+        # Remove existing [mcp_servers.brain] and [mcp_servers.brain.http_headers] sections up to next [section]
+        raw = re.sub(
+            r"(?ms)^\[mcp_servers\.brain(?:\.http_headers)?\]\n.*?(?=^\[|\Z)",
+            "",
+            raw,
+        ).rstrip()
+    updated = (raw + "\n\n" + block) if raw.strip() else block
+    CODEX_CONFIG.write_text(updated.rstrip() + "\n")
+    print(f"registered Codex MCP 'brain' in {CODEX_CONFIG}")
+    return True
+
+
+def _codex_install_hooks(dry_run: bool = False) -> None:
+    if not CODEX_HOOKS.parent.exists():
+        return
+    raw = CODEX_HOOKS.read_text() if CODEX_HOOKS.exists() else ""
+    st = json.loads(raw) if raw else {}
+    hooks = st.setdefault("hooks", {})
+    for event, entries in brain_hooks().items():
+        if event == "PostToolUseFailure":
+            continue  # Codex hooks schema may not include PostToolUseFailure; keep compatible events
+        lst = hooks.setdefault(event, [])
+        lst[:] = [e for e in lst if not any(HOOK_URL in (x.get("command", "")) for x in e.get("hooks", []))]
+        lst.extend(entries)
+    if dry_run:
+        return
+    if CODEX_HOOKS.exists():
+        _backup(CODEX_HOOKS)
+    CODEX_HOOKS.write_text(json.dumps(st, indent=2) + "\n")
+    print(f"installed Codex brain hooks in {CODEX_HOOKS}")
+
+
+def _agy_hooks_spec() -> dict:
+    tok = _token()
+
+    def cmd(event: str, timeout: int, fallback: str = "{}") -> dict:
+        c = f"curl -s -m {max(1, timeout - 1)} -H 'X-Brain-Token: {tok}' --data-binary @- {HOOK_URL}/agy/{event} || echo '{fallback}'"
+        return {"type": "command", "command": c, "timeout": timeout}
+
+    return {
+        "brain": {
+            "SessionStart": [cmd("session-start", 5)],
+            "PreInvocation": [cmd("pre-invocation", 3)],
+            "PreToolUse": [{
+                "matcher": "run_command|view_file|read_file|replace_file_content|multi_replace_file_content|write_to_file|edit_file|write_file|grep_search|find_by_name|call_mcp_tool|mcp_brain_.*|mcp__brain__.*",
+                "hooks": [cmd("pre-tool", 5, '{"decision":"allow"}')],
+            }],
+            "PostToolUse": [{
+                "matcher": "run_command|view_file|read_file|replace_file_content|multi_replace_file_content|write_to_file|edit_file|write_file|search_web|read_url_content|call_mcp_tool|mcp_.*",
+                "hooks": [cmd("post-tool", 3)],
+            }],
+            "Stop": [cmd("stop", 6)],
+        }
+    }
+
+
+def _agy_install_plugin(include_hooks: bool = True, include_rules: bool = True) -> None:
+    """Install/update native Antigravity plugin under ~/.gemini/config/plugins/brain/."""
+    if not AGY_CONFIG_DIR.exists():
+        return
+    AGY_PLUGIN_DIR.mkdir(parents=True, exist_ok=True)
+    plugin_json = {
+        "name": "brain",
+        "displayName": "Brain",
+        "version": "0.1.0",
+        "description": "Local GraphKV code graph, long-term memory, doc trees, and WAKE BRAIN protocol.",
+        "suggestedPrompts": [
+            "Wake Brain and summarize the architecture of this repository",
+            "Find callers and blast radius before editing a function",
+            "Write back an architectural decision or debugging finding to Brain",
+        ],
+    }
+    (AGY_PLUGIN_DIR / "plugin.json").write_text(json.dumps(plugin_json, indent=2) + "\n")
+    mcp_cfg = {
+        "mcpServers": {
+            "brain": {
+                "url": GATEWAY_URL,
+                "headers": {"Authorization": f"Bearer {_token()}"},
+            }
+        }
+    }
+    (AGY_PLUGIN_DIR / "mcp_config.json").write_text(json.dumps(mcp_cfg, indent=2) + "\n")
+    # Ensure no duplicate standalone 'brain' entry in ~/.gemini/config/mcp_config.json
+    standalone_mcp = AGY_CONFIG_DIR / "mcp_config.json"
+    if standalone_mcp.exists() and standalone_mcp.read_text().strip():
+        try:
+            sm = json.loads(standalone_mcp.read_text())
+            if isinstance(sm, dict) and isinstance(sm.get("mcpServers"), dict) and "brain" in sm["mcpServers"]:
+                del sm["mcpServers"]["brain"]
+                standalone_mcp.write_text(json.dumps(sm, indent=2) + "\n")
+        except json.JSONDecodeError:
+            pass
+    if include_hooks:
+        (AGY_PLUGIN_DIR / "hooks.json").write_text(json.dumps(_agy_hooks_spec(), indent=2) + "\n")
+    if include_rules:
+        rules_dir = AGY_PLUGIN_DIR / "rules"
+        rules_dir.mkdir(exist_ok=True)
+        src_rules = Path.home() / "brain/config/AGENTS.global.md"
+        if src_rules.exists():
+            (rules_dir / "AGENTS.md").write_text(src_rules.read_text())
+        skills_dst = AGY_PLUGIN_DIR / "skills"
+        skills_dst.mkdir(exist_ok=True)
+        for src in sorted(SKILLS_SRC.iterdir()):
+            if not src.is_dir():
+                continue
+            dst = skills_dst / src.name
+            if dst.is_symlink() and dst.resolve() == src.resolve():
+                continue
+            if dst.exists() or dst.is_symlink():
+                continue
+            dst.symlink_to(src)
+    print(f"installed Antigravity plugin 'brain' in {AGY_PLUGIN_DIR}")
+
+
+def _copilot_install_mcp() -> None:
+    """Register Brain HTTP MCP in ~/.copilot/mcp-config.json when ~/.copilot exists."""
+    if not COPILOT_MCP.parent.exists():
+        return
+    raw = COPILOT_MCP.read_text() if COPILOT_MCP.exists() else ""
+    cfg = json.loads(raw) if raw.strip() else {}
+    servers = cfg.setdefault("mcpServers", {})
+    servers["brain"] = {
+        "type": "http",
+        "url": GATEWAY_URL,
+        "headers": {"Authorization": f"Bearer {_token()}"},
+    }
+    COPILOT_MCP.write_text(json.dumps(cfg, indent=2) + "\n")
+    print(f"registered Copilot MCP 'brain' in {COPILOT_MCP}")
+
+
 def cmd_mcp_install(_a) -> int:
     _claude("mcp", "remove", "-s", "user", "brain")
     r = _claude("mcp", "add", "-s", "user", "-t", "http", "brain", GATEWAY_URL, "-H", f"Authorization: Bearer {_token()}")
     print("registered user-scope MCP 'brain' (global bank)" if r.returncode == 0 else f"failed: {r.stderr.strip()}")
+    _codex_install_mcp()
+    _agy_install_plugin(include_hooks=False, include_rules=False)
+    _copilot_install_mcp()
     return r.returncode
 
 
@@ -287,9 +441,11 @@ def brain_hooks() -> dict:
     return {
         "SessionStart": [{"hooks": [h("session-start", 5)]}],
         "PreCompact": [{"hooks": [h("pre-compact", 8)]}],
-        "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|mcp__brain__retain|mcp__brain__code_context|mcp__brain__recall",
+        "PreToolUse": [{"matcher": "Edit|Write|MultiEdit|NotebookEdit|Bash|Read|Grep|Glob|Agent|Task|Workflow|mcp__brain__retain|mcp__brain__code_context|mcp__brain__recall|mcp__brain__brain_prepare|mcp__brain__brain_writeback|mcp__brain__brain_graph_query|mcp__brain__brain_decide",
                         "hooks": [h("pre-tool", 5)]}],   # 5 s: the commit gate also runs gitleaks
-        "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|WebFetch|WebSearch|mcp__.*", "hooks": [h("post-tool", 3)]}],
+        "PostToolUse": [{"matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Bash|Grep|Glob|WebFetch|WebSearch|mcp__.*", "hooks": [h("post-tool", 3)]}],
+        # every subagent, workflow agents included, starts with the context-economy brief (economy.py)
+        "SubagentStart": [{"hooks": [h("subagent-start", 3)]}],
         # a failed call never reaches PostToolUse: failing test runs (non-zero exit) and output the model still saw
         "PostToolUseFailure": [{"matcher": "Bash|WebFetch|WebSearch|mcp__.*", "hooks": [h("post-tool-failure", 3)]}],
         "Stop": [{"hooks": [h("stop", 6)]}],
@@ -319,6 +475,9 @@ def cmd_hooks_install(a) -> int:
     CLAUDE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
     CLAUDE_SETTINGS.write_text(json.dumps(settings, indent=indent) + "\n")
     print(f"installed brain hooks for: {', '.join(changed)} (existing non-brain hooks kept)")
+    _codex_install_hooks(dry_run=a.dry_run)
+    if not a.dry_run:
+        _agy_install_plugin(include_hooks=True, include_rules=False)
     return 0
 
 
@@ -326,7 +485,7 @@ CLAUDE_MD = Path.home() / ".claude/CLAUDE.md"
 SKILLS_SRC = Path.home() / "brain/skills"
 SKILLS_DST = Path.home() / ".claude/skills"
 BEGIN, END = "<!-- brain:begin (managed by `brain install`; edit ~/brain/config/CLAUDE.global.md) -->", "<!-- brain:end -->"
-AGENTS = ["com.brain.omlx", "com.brain.hindsight", "com.brain.gateway", "com.brain.nightly"]
+AGENTS = ["com.brain.omlx", "com.brain.hindsight", "com.brain.system1", "com.brain.gateway", "com.brain.nightly"]
 
 
 def _backup(p: Path) -> None:
@@ -340,10 +499,10 @@ def cmd_install(a) -> int:
     """Install brain into this Mac's Claude Code: services, MCP, hooks, global CLAUDE.md block, skills."""
     plan = [
         f"LaunchAgents: {', '.join(AGENTS)} (scripts/install-launchd.sh)",
-        "user-scope MCP 'brain' -> http://127.0.0.1:7777/mcp",
-        f"hooks in {CLAUDE_SETTINGS} (merged; existing non-brain hooks kept)",
-        f"managed block in {CLAUDE_MD} from config/CLAUDE.global.md",
-        f"skills symlinked into {SKILLS_DST}: " + ", ".join(p.name for p in sorted(SKILLS_SRC.iterdir()) if p.is_dir()),
+        "user-scope MCP 'brain' -> http://127.0.0.1:7777/mcp (Claude Code, Codex, Antigravity, Copilot)",
+        f"hooks in {CLAUDE_SETTINGS}, {CODEX_HOOKS}, and {AGY_PLUGIN_DIR / 'hooks.json'}",
+        f"managed instructions in {CLAUDE_MD}, {CODEX_AGENTS}, and {AGY_PLUGIN_DIR / 'rules/AGENTS.md'}",
+        f"skills symlinked into {SKILLS_DST}, {CODEX_SKILLS}, and {AGY_PLUGIN_DIR / 'skills'}",
     ]
     print("brain install plan:\n  - " + "\n  - ".join(plan))
     if a.dry_run:
@@ -362,27 +521,45 @@ def cmd_install(a) -> int:
     CLAUDE_MD.parent.mkdir(parents=True, exist_ok=True)
     CLAUDE_MD.write_text(text)
     print(f"  wrote managed block in {CLAUDE_MD}")
-    SKILLS_DST.mkdir(parents=True, exist_ok=True)
-    for src in sorted(SKILLS_SRC.iterdir()):
-        if not src.is_dir():
+    if CODEX_AGENTS.parent.exists():
+        c_src = Path.home() / "brain/config/AGENTS.global.md"
+        if c_src.exists():
+            c_begin = "<!-- brain:begin (managed by `brain install`; edit ~/brain/config/AGENTS.global.md) -->"
+            c_block = f"{c_begin}\n{c_src.read_text().strip()}\n{END}\n"
+            c_text = CODEX_AGENTS.read_text() if CODEX_AGENTS.exists() else ""
+            _backup(CODEX_AGENTS)
+            if BEGIN.split(" (")[0] in c_text:
+                import re as _re
+                c_text = _re.sub(r"<!-- brain:begin.*?<!-- brain:end -->\n?", c_block, c_text, flags=_re.S)
+            else:
+                c_text = (c_text.rstrip() + "\n\n" if c_text.strip() else "") + c_block
+            CODEX_AGENTS.write_text(c_text)
+            print(f"  wrote managed block in {CODEX_AGENTS}")
+    _agy_install_plugin(include_hooks=True, include_rules=True)
+    for dst_root in (SKILLS_DST, CODEX_SKILLS):
+        if dst_root == CODEX_SKILLS and not CODEX_CONFIG.parent.exists():
             continue
-        dst = SKILLS_DST / src.name
-        if dst.is_symlink() and dst.resolve() == src.resolve():
-            continue
-        if dst.exists() or dst.is_symlink():
-            print(f"  skip skill {src.name}: {dst} exists and is not brain's")
-            continue
-        dst.symlink_to(src)
-        print(f"  linked skill {src.name}")
-    print("done. Restart Claude Code sessions to pick up MCP + hooks + CLAUDE.md + skills.")
+        dst_root.mkdir(parents=True, exist_ok=True)
+        for src in sorted(SKILLS_SRC.iterdir()):
+            if not src.is_dir():
+                continue
+            dst = dst_root / src.name
+            if dst.is_symlink() and dst.resolve() == src.resolve():
+                continue
+            if dst.exists() or dst.is_symlink():
+                print(f"  skip skill {src.name}: {dst} exists and is not brain's")
+                continue
+            dst.symlink_to(src)
+            print(f"  linked skill {src.name} -> {dst_root}")
+    print("done. Restart Claude Code / Codex / Antigravity sessions to pick up MCP + hooks + rules + skills.")
     return 0
 
 
 def cmd_uninstall(a) -> int:
-    """Remove only what `brain install` added (hooks, MCP entry, CLAUDE.md block, skill links, LaunchAgents).
-    Never deletes data (Postgres, mirror, backups, models stay)."""
+    """Remove only what `brain install` added (hooks, MCP entry, CLAUDE.md/AGENTS.md block, Antigravity plugin,
+    skill links, LaunchAgents). Never deletes data (Postgres, mirror, backups, models stay)."""
     if a.dry_run:
-        print("would remove: brain hooks, user MCP 'brain', CLAUDE.md managed block, brain skill symlinks, LaunchAgents " + ", ".join(AGENTS))
+        print("would remove: brain hooks, MCP 'brain', CLAUDE.md/AGENTS.md blocks, Antigravity plugin, skill links, LaunchAgents " + ", ".join(AGENTS))
         return 0
     if CLAUDE_SETTINGS.exists():
         _backup(CLAUDE_SETTINGS)
@@ -393,13 +570,35 @@ def cmd_uninstall(a) -> int:
                 del st["hooks"][ev]
         CLAUDE_SETTINGS.write_text(json.dumps(st, indent=2) + "\n")
     _claude("mcp", "remove", "-s", "user", "brain")
-    if CLAUDE_MD.exists():
-        import re as _re
-        _backup(CLAUDE_MD)
-        CLAUDE_MD.write_text(_re.sub(r"\n*<!-- brain:begin.*?<!-- brain:end -->\n?", "\n", CLAUDE_MD.read_text(), flags=_re.S))
-    for dst in SKILLS_DST.iterdir() if SKILLS_DST.exists() else []:
-        if dst.is_symlink() and str(dst.resolve()).startswith(str(SKILLS_SRC)):
-            dst.unlink()
+    if CODEX_CONFIG.exists():
+        raw = re.sub(r"(?ms)^\[mcp_servers\.brain(?:\.http_headers)?\]\n.*?(?=^\[|\Z)", "", CODEX_CONFIG.read_text()).rstrip()
+        CODEX_CONFIG.write_text(raw + "\n")
+    if CODEX_HOOKS.exists():
+        st = json.loads(CODEX_HOOKS.read_text())
+        for ev, entries in list(st.get("hooks", {}).items()):
+            st["hooks"][ev] = [e for e in entries if not any(HOOK_URL in x.get("command", "") for x in e.get("hooks", []))]
+            if not st["hooks"][ev]:
+                del st["hooks"][ev]
+        CODEX_HOOKS.write_text(json.dumps(st, indent=2) + "\n")
+    if AGY_PLUGIN_DIR.exists():
+        shutil.rmtree(AGY_PLUGIN_DIR, ignore_errors=True)
+    if COPILOT_MCP.exists():
+        try:
+            cfg = json.loads(COPILOT_MCP.read_text())
+            if isinstance(cfg.get("mcpServers"), dict) and "brain" in cfg["mcpServers"]:
+                del cfg["mcpServers"]["brain"]
+                COPILOT_MCP.write_text(json.dumps(cfg, indent=2) + "\n")
+        except json.JSONDecodeError:
+            pass
+    for md in (CLAUDE_MD, CODEX_AGENTS):
+        if md.exists():
+            import re as _re
+            _backup(md)
+            md.write_text(_re.sub(r"\n*<!-- brain:begin.*?<!-- brain:end -->\n?", "\n", md.read_text(), flags=_re.S))
+    for dst_root in (SKILLS_DST, CODEX_SKILLS):
+        for dst in dst_root.iterdir() if dst_root.exists() else []:
+            if dst.is_symlink() and str(dst.resolve()).startswith(str(SKILLS_SRC)):
+                dst.unlink()
     import os as _os
     for label in AGENTS:
         subprocess.run(["launchctl", "bootout", f"gui/{_os.getuid()}/{label}"], capture_output=True)
@@ -480,6 +679,82 @@ for llm in {llms!r}:
     return 0 if r.returncode == 0 else 1
 
 
+PAUSE_ORDER = ["com.brain.nightly", "com.brain.gateway", "com.brain.system1", "com.brain.hindsight", "com.brain.omlx"]
+PAUSE_STATE = Path.home() / "brain/var/paused.json"
+HEALTH = {"com.brain.omlx": "http://127.0.0.1:8000/v1/models", "com.brain.hindsight": "http://127.0.0.1:8888/health",
+          "com.brain.system1": "http://127.0.0.1:8011/health", "com.brain.gateway": "http://127.0.0.1:7777/health"}
+
+
+def quiet_report() -> tuple[bool, list[str]]:
+    """Benchmarks need an otherwise idle machine (the user, 2026-12-14): memory free, swap, load, and the heaviest
+    processes that are not brain's own."""
+    notes, ok = [], True
+    free = subprocess.run(["memory_pressure", "-Q"], capture_output=True, text=True).stdout.strip().splitlines()
+    pct = int(re.search(r"(\d+)%", free[-1]).group(1)) if free and re.search(r"(\d+)%", free[-1]) else 0
+    load1 = os.getloadavg()[0]
+    swap = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True).stdout.strip()
+    used = float(m.group(1)) if (m := re.search(r"used = ([\d.]+)M", swap)) else 0.0
+    notes.append(f"memory free {pct}% · load {load1:.2f} · swap used {used / 1024:.1f} GB")
+    if pct < 40 or load1 > 2.5:
+        ok = False
+        notes.append("busy: need >= 40% memory free and load <= 2.5")
+    top = subprocess.run(["ps", "-Ao", "%cpu,rss,comm", "-r"], capture_output=True, text=True).stdout.splitlines()[1:]
+    heavy = [l.split(None, 2) for l in top if l.strip()]
+    heavy = [(float(c), int(r) / 1048576, n) for c, r, n in heavy if float(c) >= 15 or int(r) > 1_500_000]
+    for c, gb, n in heavy[:6]:
+        notes.append(f"  {c:5.1f}% cpu {gb:5.2f} GB  {n[-70:]}")
+    return ok, notes
+
+
+def cmd_pause_resume(a) -> int:
+    uid = os.getuid()
+    agents_dir = Path.home() / "Library/LaunchAgents"
+    if a.cmd == "quiet-check":
+        ok, notes = quiet_report()
+        print("\n".join(notes))
+        print("quiet: ok" if ok else "quiet: NOT quiet")
+        return 0 if ok else 1
+    if a.cmd == "pause":
+        running = []
+        for label in PAUSE_ORDER:
+            r = subprocess.run(["launchctl", "print", f"gui/{uid}/{label}"], capture_output=True, text=True)
+            if r.returncode == 0:
+                running.append(label)
+                subprocess.run(["launchctl", "bootout", f"gui/{uid}/{label}"], capture_output=True)
+        PAUSE_STATE.parent.mkdir(parents=True, exist_ok=True)
+        prev = json.loads(PAUSE_STATE.read_text()).get("stopped", []) if PAUSE_STATE.exists() else []
+        PAUSE_STATE.write_text(json.dumps({"stopped": sorted(set(prev) | set(running)), "at": dt.datetime.now().isoformat()}))
+        print(f"paused: {', '.join(running) or 'nothing was running'} (Postgres stays up; hooks fail open meanwhile)")
+        print("resume with: brain resume")
+        time.sleep(3)   # let the model processes give their memory back
+        ok, notes = quiet_report()
+        print("\n".join(notes))
+        if not ok and not a.force:
+            print("the machine is still busy without brain: benchmark numbers would be noisy (see above)")
+        return 0
+    # resume: in dependency order (models, memory engine, decision worker, gateway, nightly)
+    stopped = json.loads(PAUSE_STATE.read_text()).get("stopped", []) if PAUSE_STATE.exists() else PAUSE_ORDER
+    for label in reversed(PAUSE_ORDER):
+        if label not in stopped:
+            continue
+        plist = agents_dir / f"{label}.plist"
+        r = subprocess.run(["launchctl", "bootstrap", f"gui/{uid}", str(plist)], capture_output=True, text=True)
+        if r.returncode not in (0, 5, 37):   # 5/37: already loaded
+            print(f"{label}: launchctl bootstrap failed ({r.returncode}): {r.stderr.strip()[:200]}")
+        url = HEALTH.get(label)
+        for _ in range(90 if url else 0):
+            try:
+                import httpx
+                if httpx.get(url, timeout=2).status_code < 500:
+                    break
+            except Exception:
+                pass
+            time.sleep(1)
+        print(f"resumed {label}")
+    PAUSE_STATE.unlink(missing_ok=True)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="brain", description="local brain: memory + code + docs retrieval for Claude Code")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -487,7 +762,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("status", help="services + repos + memory governance summary")
     s = sub.add_parser("add-repo"); s.add_argument("path"); s.add_argument("--slug"); s.add_argument("--no-mcp", action="store_true")
     s = sub.add_parser("remove-repo"); s.add_argument("slug")
-    s = sub.add_parser("reindex"); s.add_argument("slug")
+    s = sub.add_parser("reindex"); s.add_argument("slug"); s.add_argument("--force", action="store_true")
     s = sub.add_parser("review"); s.add_argument("--approve", nargs="*"); s.add_argument("--reject", nargs="*")
     s.add_argument("--accept-proposal", type=int, nargs="*", help="apply supersede proposals (by number)")
     s.add_argument("--dismiss-proposal", type=int, nargs="*", help="close supersede proposals without applying them")
@@ -535,7 +810,26 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("path")
     s.add_argument("--repo", help="attach it to a repo's docs instead of the global ones")
     s.add_argument("--summarize", action="store_true", help="also write the sections' one-line summaries now (local LLM)")
+    s = sub.add_parser("system1-status", help="check System 1 local MLX decision worker status and memory")
+    sub.add_parser("system1-reload", help="hot-reload the configured System 1 decision model")
+    s = sub.add_parser("pause", help="stop brain's services (models, gateway, nightly) for a clean benchmark; Postgres stays")
+    s.add_argument("--force", action="store_true", help="pause even if the machine is busy")
+    sub.add_parser("resume", help="start the services `brain pause` stopped, and wait until they answer")
+    sub.add_parser("quiet-check", help="is this Mac quiet enough to benchmark on? (memory, swap, load, busy processes)")
     a = p.parse_args(argv)
+    if a.cmd == "pause" or a.cmd == "resume" or a.cmd == "quiet-check":
+        return cmd_pause_resume(a)
+    if a.cmd == "system1-status":
+        from .system1.engine import get_engine
+        print(json.dumps(get_engine().health(), indent=2))
+        return 0
+    if a.cmd == "system1-reload":
+        import httpx
+        from .db import secrets
+        r = httpx.post("http://127.0.0.1:8011/v1/reload", headers={"X-Brain-Token": secrets()["BRAIN_TOKEN"]}, timeout=60)
+        r.raise_for_status()
+        print(r.text)
+        return 0
     if a.cmd == "doctor":
         from . import doctor
         return doctor.run(verbose=True)

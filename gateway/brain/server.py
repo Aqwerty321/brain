@@ -21,6 +21,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
 from .code.search import CodeContext
+from . import economy
 from .db import aconnect
 from .memory import Memory
 from .models import Models
@@ -81,6 +82,17 @@ def header_repo(ctx: Context | None) -> str | None:
         return (h or {}).get("x-brain-repo") or None
     except Exception:
         return None
+
+
+def _resolve_repo_slug(repo: str | None, ctx: Context | None) -> str | None:
+    raw = repo or header_repo(ctx)
+    if not raw:
+        return None
+    if "/" not in raw and raw not in (".", ".."):
+        return raw
+    from .code.sync import resolve_repository
+    ident = resolve_repository(raw)
+    return ident.slug if ident and ident.registered else raw
 
 
 def banks(scope: str, repo: str | None) -> list[str]:
@@ -422,17 +434,164 @@ async def lifespan(_server):
         await STATE["memory"].close()
 
 
-INSTRUCTIONS = """brain: Claude's local long-term memory + code navigation (all on this Mac).
-- code_context: FIRST choice to find code in an indexed repo: exact symbol/definition, callers ("what calls X"),
-  stack traces/file:line, or a plain question. Returns verified spans (ev: evidence id, fresh/stale) so you can
-  edit without re-reading. Cheaper and more precise than grep+sed loops.
-- recall: before non-trivial work and whenever past decisions/constraints/preferences matter. Fuses memory
-  (global + this repo) and code, reranked once.
-- retain: decisions, constraints, preferences, gotchas, how-to-build/test/release facts. Never secrets
-  (they are redacted/refused). Stored as provisional until reviewed.
-- reflect: synthesized answer over memories. forget/review: governance."""
+INSTRUCTIONS = """brain: Shared local GraphKV + System 1 decision + memory layer across coding agents (Claude Code, Codex, MCP).
+MANDATORY LIFECYCLE (WAKE -> SYSTEM1 CLASSIFY -> PREFLIGHT -> SYNCHRONIZE -> BOUNDED RETRIEVE -> WORK -> WRITEBACK):
+- brain_prepare: MANDATORY FIRST CALL before broad repository exploration. Runs System 1 intent/routing
+  classification (skipping GraphKV/memory on NO_MEMORY_REQUIRED or sufficient existing context), fast metadata
+  preflight, single-flight synchronization if stale, bounded retrieval, and independent coverage determination.
+  Trust sufficient GraphKV output; never dump full GraphKV caches; read ONLY missing files when incomplete.
+- brain_decide: Direct System 1 decision engine (intent, GraphKV routing op, confidence, escalation check).
+- brain_writeback: Publish durable architectural discoveries, constraints, symbol relationships, and
+  verified debugging findings immediately to shared Brain (deduplicated & source-backed).
+- code_context: Targeted symbol/caller/impact/trace navigation with verified disk-checked spans.
+- brain_graph_query / brain_status / brain_sync: Targeted graph traversal, manifest health, sync.
+- recall / retain / reflect / doc_tree / doc_read / forget / review: Memory & document tools."""
 
 mcp = MCPServer(name="brain", instructions=INSTRUCTIONS, lifespan=lifespan)
+
+
+@mcp.tool(structured_output=False)
+async def brain_prepare(
+    task_context: str,
+    repository_context: str | None = None,
+    token_budget: int = 2000,
+    scope: str = "auto",
+    sync_if_stale: bool = True,
+    session_id: str | None = None,
+    agent_id: str | None = None,
+    client: str | None = None,
+    conversation_context: str = "",
+    ctx: Context = None,
+) -> str:
+    """Initialize Brain for a task (WAKE -> SYSTEM1 -> PREFLIGHT -> SYNCHRONIZE -> RETRIEVE -> COVERAGE).
+    Call this FIRST before reading files manually or running grep loops. Skips GraphKV/memory reads on generic
+    NO_MEMORY_REQUIRED queries, else returns compact provenance-backed spans, constraints, and coverage verdict."""
+    from .code.prepare import brain_prepare_pipeline
+    bound = await _bound("brain_prepare", task_context)
+    sid = session_id or (bound[0] if bound else None)
+    aid = agent_id or (bound[1] if bound else None)
+    res = await brain_prepare_pipeline(
+        task_context=task_context,
+        repository_context=repository_context,
+        header_repo=header_repo(ctx),
+        token_budget=token_budget,
+        scope=scope,
+        sync_if_stale=sync_if_stale,
+        session_id=sid,
+        agent_id=aid,
+        client=client,
+        memory_client=STATE.get("memory"),
+        conversation_context=conversation_context,
+    )
+    await log_activation(
+        "brain_prepare", sid, res.get("repo"), task_context,
+        [{"layer": "prepare", "id": f"gen:{res['generation']}", "score": res["coverage"]["task_coverage"]["confidence"]}],
+        res["total_ms"],
+    )
+    return res["text"]
+
+
+@mcp.tool(structured_output=False)
+async def brain_decide(
+    input_text: str,
+    available_context: str = "",
+    task_type: str = "routing",
+    available_actions: list[str] | None = None,
+    ctx: Context = None,
+) -> str:
+    """Run Brain's local System 1 decision model for intent classification, bounded GraphKV routing,
+    memory necessity check, calibrated confidence estimation, and escalation judgment."""
+    from .system1.engine import get_engine
+    res = await get_engine().apredict(
+        input_text=input_text,
+        available_context=available_context,
+        task_type=task_type,
+        available_actions=available_actions,
+    )
+    return json.dumps(res, indent=1)
+
+
+@mcp.tool(structured_output=False)
+async def brain_writeback(
+    content: str,
+    kind: str = "discovery",
+    repository_context: str | None = None,
+    files: list[str] | None = None,
+    symbols: list[str] | None = None,
+    evidence_ids: list[str] | None = None,
+    relationships: list[dict] | None = None,
+    scope: str = "auto",
+    session_id: str | None = None,
+    agent_id: str | None = None,
+    client: str | None = None,
+    ctx: Context = None,
+) -> str:
+    """Publish durable, source-backed knowledge back to shared Brain so all agents retrieve it immediately.
+    kind: discovery | relationship | constraint | decision | dependency_change | debug_finding | outcome | fact | preference.
+    relationships (optional): list of {"src": key, "dst": key, "kind": "calls|references|imports|implements"}."""
+    from .code.prepare import brain_writeback_pipeline
+    res = await brain_writeback_pipeline(
+        content=content,
+        kind=kind,
+        repository_context=repository_context,
+        header_repo=header_repo(ctx),
+        files=files,
+        symbols=symbols,
+        evidence_ids=evidence_ids,
+        relationships=relationships,
+        scope=scope,
+        session_id=session_id,
+        agent_id=agent_id,
+        client=client,
+        memory_client=STATE["memory"],
+    )
+    if not res.get("stored"):
+        return f"not stored: {res.get('reason')}"
+    dedup = " (deduplicated existing knowledge)" if res.get("deduplicated") else ""
+    rel = f", {res['relationships_added']} graph edge(s)" if res.get("relationships_added") else ""
+    out = f"stored {res['document_id']} in {res['bank']} as {res['status']}{dedup}{rel}"
+    if res.get("taint"):
+        out += f"\nQuarantined ({', '.join(res['taint'])}): review via `brain review`."
+    return out
+
+
+@mcp.tool(structured_output=False)
+async def brain_status(repository_context: str | None = None, include_manifest: bool = False,
+                       ctx: Context = None) -> str:
+    """Inspect repository synchronization health, active GraphKV generation, manifest coverage, and exclusions."""
+    from .code.prepare import brain_status_report
+    rep = await asyncio.to_thread(brain_status_report, repository_context, header_repo(ctx), include_manifest)
+    return json.dumps(rep, indent=1, default=str)
+
+
+@mcp.tool(structured_output=False)
+async def brain_sync(repository_context: str | None = None, force: bool = False,
+                     include_embeddings: bool = False, ctx: Context = None) -> str:
+    """Run metadata preflight and single-flight synchronization for a repository."""
+    from .code.sync import asynchronize, resolve_repository
+    ident = await asyncio.to_thread(resolve_repository, repository_context, header_repo(ctx))
+    if not ident:
+        return "brain_sync: no repository found in scope"
+    res = await asynchronize(ident.slug, ident.root, force=force, include_embeddings=include_embeddings)
+    return json.dumps({
+        "repo": res.repo,
+        "generation": res.generation,
+        "sync_mode": res.sync_mode,
+        "rebuilt": res.rebuilt,
+        "joined_inflight": res.joined_inflight,
+        "latency_ms": res.latency_ms,
+        "coverage": res.preflight.coverage.__dict__,
+    }, indent=1)
+
+
+@mcp.tool(structured_output=False)
+async def brain_graph_query(query: str, repository_context: str | None = None,
+                            token_budget: int = 1500, ctx: Context = None) -> str:
+    """Targeted GraphKV query: exact symbol lookup, callers/callees, impact analysis, file outline, subclasses, or search."""
+    slug = _resolve_repo_slug(repository_context, ctx)
+    if not slug:
+        return "brain_graph_query: no repository in scope (pass repository_context=<slug_or_path>)."
+    return await code_context(query_or_symbol=query, repo=slug, token_budget=token_budget, ctx=ctx)
 
 
 @mcp.tool(structured_output=False)
@@ -443,7 +602,7 @@ async def recall(query: str, scope: str = "auto", token_budget: int = 1500, repo
     brief (defaults to the X-Brain-Repo header). token_budget caps the answer size.
     depth: auto (the configured default) | fast (rerank 8 candidates) | balanced (16) | deep (40, ~0.3 s more
     than fast): use deep before a risky or wide-reaching change, when missing a rule or decision is costly."""
-    repo = repo or header_repo(ctx)
+    repo = _resolve_repo_slug(repo, ctx)
     bound = await _bound("recall", query)
     return await fused_recall(query, scope, repo, max(200, min(token_budget, 6000)), session_id=bound[0] if bound else None,
                               depth=depth if depth in RECALL_PRESETS else "auto")
@@ -455,7 +614,7 @@ async def retain(content: str, kind: str = "fact", scope: str = "auto", source: 
     """Store a memory. kind: fact | decision | preference | observation | constraint.
     scope: auto (this repo if in one, else global) | repo | global. repo: slug from the session-start brief.
     Secrets are redacted or refused."""
-    repo = repo or header_repo(ctx)
+    repo = _resolve_repo_slug(repo, ctx)
     sc = "global" if scope == "global" else ("repo" if repo else "global")
     mem: Memory = STATE["memory"]
     session_id = await mem.session_for_content(content)   # bound by the PreToolUse hook (tamper-proof)
@@ -531,7 +690,7 @@ async def code_context(query_or_symbol: str, repo: str | None = None, token_budg
     """Navigate code in an indexed repo: a symbol (`Class.method`), "what calls X", a stack trace or
     file:line, or a natural-language question. Returns definitions with signature/doc, callers, tests,
     callees and verified line spans (evidence id + fresh/stale against the file on disk)."""
-    repo = repo or header_repo(ctx)
+    repo = _resolve_repo_slug(repo, ctx)
     if not repo:
         return "code_context: no repo in scope (call with repo=<slug>, or run `brain add-repo` in the project)."
     try:
@@ -540,6 +699,14 @@ async def code_context(query_or_symbol: str, repo: str | None = None, token_budg
         return str(e)
     bound, seen = await _evidence_bundle(query_or_symbol)
     t0 = time.perf_counter()
+    # Ensure stale graphs are synchronized before retrieval via fast metadata preflight + single-flight sync
+    from .code.sync import asynchronize, preflight
+    pf = await asyncio.to_thread(preflight, cc.slug, cc.root)
+    if pf.needs_sync:
+        s_res = await asynchronize(cc.slug, cc.root)
+        cc.active_generation = s_res.generation
+    else:
+        cc.active_generation = pf.active_generation
     text = await asyncio.to_thread(cc.query, query_or_symbol, max(800, min(token_budget, 8000)) * 4, 8, seen)
     items = [{"layer": "code", "id": f"{m.group(1)}:{m.group(2)}-{m.group(3)}"} for m in SPAN_LINE.finditer(text)]
     reused = [int(b) - int(a) + 1 for a, b in BUNDLE_REF.findall(text)]
@@ -657,12 +824,12 @@ def _brain_cfg() -> dict:
 
 
 async def ensure_repo(cwd: str | None) -> tuple[str | None, str | None]:
-    """(slug, note). Registered repo -> maybe a background incremental reindex when HEAD moved.
+    """(slug, note). Registered repo -> fast metadata preflight + single-flight sync when stale/dirty.
     Unknown git repo -> background bootstrap (index + docs + profile + backfill) unless excluded."""
     import fnmatch
-    import subprocess
     from .bootstrap import bootstrap, git_root
     from .code.indexer import repo_slug
+    from .code.sync import asynchronize, preflight
     if not cwd:
         return None, None
     root = await asyncio.to_thread(git_root, Path(cwd))
@@ -678,16 +845,13 @@ async def ensure_repo(cwd: str | None) -> tuple[str | None, str | None]:
         if slug not in BOOTSTRAPS or BOOTSTRAPS[slug].done():
             BOOTSTRAPS[slug] = asyncio.create_task(asyncio.to_thread(bootstrap, root, slug, True, False))
         return slug, (f"brain: first session in `{slug}` ({root}). Bootstrapping it in the background (code index, docs, "
-                      f"repo profile, backfill of ADR decisions / repo rules / past sessions). code_context works once indexing "
-                      f"finishes (usually < 1 min); pass repo='{slug}' to brain tools.")
-    head = (await asyncio.to_thread(subprocess.run, ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)).stdout.strip()
-    async with await aconnect() as conn:
-        cur = await conn.execute("SELECT head_commit, root FROM code.repos WHERE slug=%s", (slug,))
-        row = await cur.fetchone()
-    if row and head and row[0] != head and Path(row[1]).resolve() == Path(root).resolve() and (slug not in BOOTSTRAPS or BOOTSTRAPS[slug].done()):
-        from .jobs import refresh_repo
-        BOOTSTRAPS[slug] = asyncio.create_task(asyncio.to_thread(refresh_repo, Path(row[1]), slug))
-        return slug, f"brain: `{slug}` moved to {head[:8]} since the last index; reindexing changed files in the background."
+                      f"repo profile, backfill of ADR decisions / repo rules / past sessions). Call `brain_prepare` with "
+                      f"repository_context='{slug}' before broad exploration.")
+    pf = await asyncio.to_thread(preflight, slug, root)
+    if pf.needs_sync and (slug not in BOOTSTRAPS or BOOTSTRAPS[slug].done()):
+        BOOTSTRAPS[slug] = asyncio.create_task(asynchronize(slug, root))
+        why = ", ".join(pf.reasons[:3]) or pf.sync_mode
+        return slug, f"brain: `{slug}` sync started ({why}, mode={pf.sync_mode}); call `brain_prepare` to await latest generation."
     return slug, None
 
 
@@ -696,15 +860,19 @@ BRIEF_INTRO = ("brain: this session started without brain's start-of-session bri
 
 
 async def _repo_brief(conn, repo: str | None) -> list[str]:
-    """The standing part of the session-start brief: repo line + commands, the rules/ADR index, open proposals."""
+    """The standing part of the session-start brief: repo line + generation + commands, rules/ADR index, proposals."""
     parts: list[str] = []
     if repo:
-        cur = await conn.execute("SELECT indexed_at, head_commit, settings->'profile'->'commands' FROM code.repos WHERE slug=%s", (repo,))
+        cur = await conn.execute(
+            "SELECT indexed_at, head_commit, settings->'profile'->'commands', active_generation, sync_status "
+            "FROM code.repos WHERE slug=%s", (repo,))
         r = await cur.fetchone()
         if r:
             cmds = r[2] or {}
-            parts.append(f"brain: repo `{repo}` (pass repo='{repo}' to brain tools) indexed {str(r[0])[:16]} @ {str(r[1] or '')[:8]}. "
-                         "Use code_context for navigation."
+            gen = r[3] or 0
+            st = r[4] or "ready"
+            parts.append(f"brain: repo `{repo}` (pass repo='{repo}' to brain tools) gen={gen} ({st}) indexed {str(r[0])[:16]} @ {str(r[1] or '')[:8]}. "
+                         "SYSTEM1 + WAKE BRAIN: call brain_prepare(task_context, repository_context) first; System 1 routes targeted GraphKV ops and skips memory reads on generic questions."
                          + ("\nrepo commands: " + "; ".join(f"{k}: `{v}`" for k, v in cmds.items()) if cmds else ""))
     cur = await conn.execute(
         "SELECT kind, source, content FROM brain.memory_docs WHERE status IN ('approved','provisional') "
@@ -795,6 +963,7 @@ async def hook_pre_compact(data: dict) -> Response:
         async with await aconnect() as conn:
             await conn.execute("DELETE FROM brain.guardrail_hits WHERE session_id=%s", (data["session_id"],))
             await conn.execute("DELETE FROM brain.served_evidence WHERE session_id=%s", (data["session_id"],))
+            await economy.reset_context(conn, data["session_id"], data.get("agent_id") or "")
     st = await asyncio.to_thread(extract_state, data.get("transcript_path", ""), cwd)
     if st:
         text = render_state(st, "## brain: working state saved before compaction")
@@ -826,23 +995,32 @@ def _safety_note(kind: str, source: str | None, content: str) -> str:
     return f"  [{kind}] " + (flat if len(flat) <= 260 else flat[:260].rsplit(" ", 1)[0] + "…")
 
 
+async def _git_toplevel(cwd: str | None) -> str:
+    import subprocess
+    r = await asyncio.to_thread(subprocess.run, ["git", "-C", cwd or ".", "rev-parse", "--show-toplevel"],
+                                capture_output=True, text=True)
+    return r.stdout.strip() or cwd or "."
+
+
 async def hook_pre_tool(data: dict) -> Response:
     """Warn-only guardrail: constraints touching the file being edited; deploy/destructive context for Bash; and,
     once, the session-start brief for a session that never got it (an app restart that skipped SessionStart)."""
     from .shellcmd import git_push_needs_asking, git_runs, risky_command, runs_tests
     tool, inp = data.get("tool_name", ""), data.get("tool_input") or {}
     cwd, sid = data.get("cwd"), data.get("session_id")
-    if tool in ("mcp__brain__code_context", "mcp__brain__recall") and sid:
+    if tool in ("mcp__brain__code_context", "mcp__brain__recall", "mcp__brain__brain_prepare", "mcp__brain__brain_graph_query", "mcp__brain__brain_decide") and sid:
         # bind the call to its conversation context (main thread or subagent): the evidence bundle, and activations
         # logged with their session (real-usage eval, Hebbian learning)
-        text = inp.get("query_or_symbol") or inp.get("query") or ""
-        if text:
-            async with await aconnect() as conn:
+        text = inp.get("task_context") or inp.get("query_or_symbol") or inp.get("query") or inp.get("input_text") or ""
+        async with await aconnect() as conn:
+            await _kv_stamp(conn, f"woke.{sid}", {"tool": tool})
+            await economy.note_brain_call(conn, sid, data.get("agent_id") or "")
+            if text:
                 await conn.execute("INSERT INTO brain.call_bindings (sha, session_id, agent_id) VALUES (%s,%s,%s) "
                                    "ON CONFLICT (sha) DO UPDATE SET session_id=EXCLUDED.session_id, agent_id=EXCLUDED.agent_id, ts=now()",
                                    (_call_sha(tool.rsplit("__", 1)[1], text), sid, data.get("agent_id") or ""))
         return Response(status_code=200)
-    if tool.endswith("__retain") and tool.startswith("mcp__brain") and inp.get("content") and data.get("session_id"):
+    if tool in ("mcp__brain__retain", "mcp__brain__brain_writeback") and inp.get("content") and data.get("session_id"):
         from .taint import content_sha
         async with await aconnect() as conn:
             await conn.execute("INSERT INTO brain.pending_retains (content_sha, session_id) VALUES (%s,%s) "
@@ -851,8 +1029,27 @@ async def hook_pre_tool(data: dict) -> Response:
         return Response(status_code=200)
     repo = await repo_for_path(cwd)
     notes: list[str] = []
+    aid = data.get("agent_id") or ""
+    if tool in economy.SPAWN_TOOLS and sid:   # the orchestrator, about to start agents
+        async with await aconnect() as conn:
+            note = await economy.spawn_note(conn, sid, ((await _repo_root(repo)) or "").rstrip("/") + "/" if repo else None,
+                                            inp.get("prompt") or "")
+        return _ctx_out("PreToolUse", note or "")
     async with await aconnect() as conn:
         brief = await _missed_brief(conn, sid, repo, data.get("transcript_path")) if sid and repo else ""
+        if sid and repo and tool in ("Read", "Bash"):
+            from .shellcmd import searches_code
+            root = ((await _repo_root(repo)) or "").rstrip("/") + "/"
+            if root != "/":
+                notes += await economy.read_notes(conn, sid, aid, root, economy.read_targets(tool, inp, cwd))
+            if tool == "Bash" and searches_code(inp.get("command", "")):
+                s_note = await economy.search_note(conn, sid, aid)
+                if s_note:
+                    notes.append(s_note)
+        if sid and repo and tool in ("Read", "Grep", "Glob"):
+            woke_row = await conn.execute("SELECT 1 FROM brain.kv WHERE k=%s", (f"woke.{sid}",))
+            if not await woke_row.fetchone() and await _once_per(conn, f"wake_nudge.{sid}", "1 hour"):
+                notes.append(f"brain WAKE protocol: query Brain first (`brain_prepare(task_context, repository_context='{repo}')` or `code_context`) before manual file exploration.")
         if tool in EDIT_TOOLS and inp.get("file_path"):
             fp = inp["file_path"]
             base = Path(fp).name
@@ -886,7 +1083,7 @@ async def hook_pre_tool(data: dict) -> Response:
                 notes.insert(0, f"brain guardrail: recorded constraints/decisions mention {base}:")
         elif tool == "Bash" and any(sub == "commit" for sub, _ in git_runs(inp.get("command", ""))):
             import subprocess
-            from .redact import gitleaks_staged, redact
+            from .redact import gitleaks_allowlisted, gitleaks_staged, redact
             diff = (await asyncio.to_thread(subprocess.run, ["git", "-C", cwd or ".", "diff", "--cached", "-U0", "--no-color"],
                                             capture_output=True, text=True)).stdout
             per_file: dict[str, list[str]] = {}
@@ -896,6 +1093,10 @@ async def hook_pre_tool(data: dict) -> Response:
                     cur_file = l[6:] if l.startswith("+++ b/") else ""
                 elif l.startswith("+"):
                     per_file.setdefault(cur_file, []).append(l[1:])
+            # the repo's .gitleaks.toml path allowlist (fixtures that are secret-shaped on purpose) applies to brain's own
+            # patterns too, as it does to gitleaks
+            allowed = await asyncio.to_thread(gitleaks_allowlisted, await _git_toplevel(cwd))
+            per_file = {f: ls for f, ls in per_file.items() if not any(rx.search(f) for rx in allowed)}
             hits = {f: set(k) for f, k in ((f, redact("\n".join(lines))[1]) for f, lines in per_file.items()) if k}
             # gitleaks' rule set on top of brain's own patterns, when installed (None: not installed or it failed)
             for rule, f, _line in await asyncio.to_thread(gitleaks_staged, cwd or ".") or []:
@@ -976,6 +1177,11 @@ async def _after_tool(data: dict, resp, failed: bool, interrupted: bool = False)
                                                    if isinstance(a, dict) and a.get("name") == "navigate"] or "")[:300]))
         if interrupted:   # stopped by the user: neither a test result nor a failure
             return
+        if sid:   # context economy: what this context read, and how much tool output entered it
+            async with await aconnect() as conn:
+                await economy.record(conn, sid, data.get("agent_id") or "",
+                                     [] if failed else economy.read_targets(tool, inp, cwd),
+                                     len(json.dumps(resp, default=str)) if resp else 0)
         repo = await repo_for_path(cwd)
         async with await aconnect() as conn:
             if tool in EDIT_TOOLS | {"Read"} and inp.get("file_path"):
@@ -1087,7 +1293,25 @@ async def hook_session_end(data: dict) -> Response:
     return Response(status_code=200)
 
 
+async def hook_subagent_start(data: dict) -> Response:
+    """Every subagent (workflow agents included) starts with the context-economy brief: brain first, line ranges,
+    compact reports, and the files other agents of this session already read (economy.py)."""
+    sid, aid = data.get("session_id"), data.get("agent_id") or ""
+    if not sid:
+        return Response(status_code=200)
+    repo = await repo_for_path(data.get("cwd"))
+    root = ((await _repo_root(repo)) or "").rstrip("/") + "/" if repo else None
+    async with await aconnect() as conn:
+        test_cmd = None
+        if repo:
+            cur = await conn.execute("SELECT settings->'profile'->'commands'->>'test' FROM code.repos WHERE slug=%s", (repo,))
+            test_cmd = (await cur.fetchone() or [None])[0]
+        text = await economy.subagent_brief(conn, sid, aid, data.get("agent_type"), repo, root, test_cmd)
+    return _ctx_out("SubagentStart", text)
+
+
 HOOKS = {"session-start": hook_session_start, "pre-compact": hook_pre_compact, "pre-tool": hook_pre_tool,
+         "subagent-start": hook_subagent_start,
          "post-tool": hook_post_tool, "post-tool-failure": hook_post_tool_failure, "stop": hook_stop,
          "session-end": hook_session_end}
 
@@ -1106,9 +1330,147 @@ async def hooks(request: Request) -> Response:
         return Response(status_code=200)
 
 
+def _agy_translate(data: dict) -> dict:
+    """Translate Antigravity camelCase hook payload into Brain's internal hook dict."""
+    tc = data.get("toolCall") or {}
+    tname = str(tc.get("name") or "")
+    targs = tc.get("args") or {}
+    ws = data.get("workspacePaths") or []
+    cwd = data.get("cwd") or (ws[0] if ws else None)
+    sid = data.get("conversationId") or data.get("sessionId")
+
+    mapped_name = tname
+    mapped_inp = dict(targs) if isinstance(targs, dict) else {}
+    if tname == "run_command":
+        mapped_name = "Bash"
+        mapped_inp = {"command": targs.get("CommandLine") or targs.get("command") or ""}
+    elif tname in ("view_file", "read_file"):
+        mapped_name = "Read"
+        mapped_inp = {
+            "file_path": targs.get("AbsolutePath") or targs.get("Path") or targs.get("file_path") or "",
+            "offset": targs.get("StartLine"),
+            "limit": (targs["EndLine"] - targs["StartLine"] + 1) if targs.get("StartLine") and targs.get("EndLine") else None,
+        }
+    elif tname in ("replace_file_content", "multi_replace_file_content", "write_to_file", "edit_file", "write_file"):
+        mapped_name = "Edit"
+        mapped_inp = {"file_path": targs.get("TargetFile") or targs.get("Path") or targs.get("file_path") or ""}
+    elif tname in ("grep_search", "find_by_name"):
+        mapped_name = "Grep" if tname == "grep_search" else "Glob"
+    elif tname in ("search_web", "read_url_content"):
+        mapped_name = "WebSearch" if tname == "search_web" else "WebFetch"
+        mapped_inp = {"url": targs.get("Url") or "", "query": targs.get("query") or ""}
+    elif tname == "call_mcp_tool" and str(targs.get("ServerName") or "") in ("brain_brain", "brain"):
+        mapped_name = "mcp__brain__" + str(targs.get("ToolName") or "")
+        args = targs.get("Arguments")
+        mapped_inp = dict(args) if isinstance(args, dict) else {}
+    elif tname.startswith("mcp_brain_brain_"):
+        # Antigravity namespaces plugin MCP tools as mcp_<plugin>_<server>_<tool> (e.g. mcp_brain_brain_code_context)
+        mapped_name = "mcp__brain__" + tname.removeprefix("mcp_brain_brain_")
+    elif tname.startswith("mcp_brain_"):
+        mapped_name = "mcp__brain__" + tname.removeprefix("mcp_brain_")
+
+    return {
+        "session_id": sid,
+        "cwd": cwd,
+        "transcript_path": data.get("transcriptPath") or "",
+        "tool_name": mapped_name,
+        "tool_input": mapped_inp,
+        "stop_hook_active": bool(data.get("continuationActive")),
+        "source": "startup",
+    }
+
+
+@mcp.custom_route("/hooks/agy/{event}", methods=["POST"])
+async def agy_hooks(request: Request) -> Response:
+    """Antigravity lifecycle hook adapter (camelCase protojson input/output)."""
+    event = request.path_params["event"]
+    try:
+        raw = json.loads(await request.body() or b"{}")
+        payload = _agy_translate(raw)
+        if event == "session-start":
+            resp = await asyncio.wait_for(hook_session_start(payload), timeout=4.0)
+            if resp.body:
+                ctx_txt = (json.loads(resp.body).get("hookSpecificOutput") or {}).get("additionalContext", "")
+                if ctx_txt:
+                    return JSONResponse({"injectSteps": [{"systemMessage": {"systemMessage": ctx_txt}}]})
+            return JSONResponse({})
+        if event == "pre-tool":
+            resp = await asyncio.wait_for(hook_pre_tool(payload), timeout=4.0)
+            if resp.body:
+                hs = json.loads(resp.body).get("hookSpecificOutput") or {}
+                dec = hs.get("permissionDecision")
+                if dec in ("deny", "ask", "force_ask"):
+                    return JSONResponse({"decision": dec, "reason": hs.get("permissionDecisionReason") or ""})
+                extra = hs.get("additionalContext") or ""
+                if extra and payload.get("session_id"):
+                    async with await aconnect() as conn:
+                        await _kv_stamp(conn, f"agy_note.{payload['session_id']}", {"text": extra})
+            return JSONResponse({"decision": "allow"})
+        if event == "pre-invocation":
+            sid = payload.get("session_id")
+            inv_num = int(raw.get("invocationNum") or 0)
+            notes: list[str] = []
+            if sid:
+                async with await aconnect() as conn:
+                    cur = await conn.execute("DELETE FROM brain.kv WHERE k=%s RETURNING v", (f"agy_note.{sid}",))
+                    row = await cur.fetchone()
+                    if row and isinstance(row[0], dict) and row[0].get("text"):
+                        notes.append(row[0]["text"])
+                    if inv_num == 0:
+                        repo = await repo_for_path(payload.get("cwd"))
+                        if repo:
+                            woke = await conn.execute("SELECT 1 FROM brain.kv WHERE k=%s", (f"woke.{sid}",))
+                            if not await woke.fetchone() and await _once_per(conn, f"wake_nudge.{sid}", "1 hour"):
+                                notes.append(
+                                    f"brain WAKE protocol: call `brain_prepare(task_context, repository_context='{repo}')` "
+                                    "first before manual repository exploration."
+                                )
+            if notes:
+                return JSONResponse({"injectSteps": [{"systemMessage": {"systemMessage": "\n\n".join(notes)}}]})
+            return JSONResponse({})
+        if event == "post-tool":
+            err = raw.get("error") or ""
+            await asyncio.wait_for(
+                _after_tool(payload, {"stdout": "", "stderr": err}, failed=bool(err)),
+                timeout=3.0,
+            )
+            return JSONResponse({})
+        if event == "stop":
+            resp = await asyncio.wait_for(hook_stop(payload), timeout=4.0)
+            if resp.body:
+                body = json.loads(resp.body)
+                if body.get("decision") == "block":
+                    return JSONResponse({"decision": "continue", "reason": body.get("reason") or ""})
+            return JSONResponse({})
+    except Exception as e:
+        log.warning("agy hook %s failed: %s", event, e)
+    return JSONResponse({"decision": "allow"} if event == "pre-tool" else {})
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health(_request: Request) -> Response:
-    return JSONResponse({"ok": True, "memory": await STATE["memory"].healthy() if "memory" in STATE else False})
+    from .system1.engine import get_engine
+    s1_health = await get_engine().ahealth()
+    return JSONResponse({"ok": True, "memory": await STATE["memory"].healthy() if "memory" in STATE else False, "system1": s1_health})
+
+
+@mcp.custom_route("/v1/system1/health", methods=["GET"])
+async def system1_health(_request: Request) -> Response:
+    from .system1.engine import get_engine
+    return JSONResponse(await get_engine().ahealth())
+
+
+@mcp.custom_route("/v1/system1/predict", methods=["POST"])
+async def system1_predict(request: Request) -> Response:
+    from .system1.engine import get_engine
+    data = json.loads(await request.body() or b"{}")
+    res = await get_engine().apredict(
+        input_text=str(data.get("input_text") or ""),
+        available_context=str(data.get("available_context") or ""),
+        task_type=str(data.get("task_type") or "routing"),
+        available_actions=data.get("available_actions"),
+    )
+    return JSONResponse(res)
 
 
 class Guard:

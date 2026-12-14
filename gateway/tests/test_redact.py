@@ -21,3 +21,17 @@ def test_no_false_positive_on_code_words():
     t = "Use the token bucket algorithm; password hashing goes through argon2 in auth.py"
     out, kinds = redact(t)
     assert out == t and kinds == []
+
+
+def test_code_that_only_looks_like_a_secret():
+    """The commit gate flagged antigravity's System 1 code (2026-12-14): token accounting, tokenizer setup and a DSN
+    whose password is filled at runtime are not secrets; literals still are."""
+    for line in ["self.total_context_tokens = self.fresh + self.cache_read_tokens",
+                 "fresh_input_tokens=sum(s.fresh for s in sims),", "token_budget=token_budget,",
+                 'TOKEN_PATH = Path.home() / ".brain" / "token"', '_PATH_TOKEN_RE = re.compile(r"[a-z]+")',
+                 "self.tokenizer = AutoTokenizer.from_pretrained(folder)",
+                 'return f"postgresql://brain_gateway:{pw}@127.0.0.1:5432/brain"', "url = 'redis://app:$REDIS_PASS@db'"]:
+        assert redact(line)[1] == [], line
+    for line in ["API_TOKEN=ghx9Qz81kLmP0aaa", 'password = "hunter2hunter2"', "DB_PASSWORD: s3cr3tValue99",
+                 "postgresql://user:realpass123@db:5432/x"]:
+        assert redact(line)[1], line

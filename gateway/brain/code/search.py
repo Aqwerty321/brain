@@ -12,6 +12,7 @@ index never silently hands out wrong code.
 from __future__ import annotations
 
 from contextvars import ContextVar
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -63,14 +64,23 @@ class Hit:
     why: list[str] = field(default_factory=list)
 
 
-@lru_cache(maxsize=16)
-def _bm25(slug: str, mtime: float) -> BM25Index:  # mtime in the key -> reload after reindex
-    return BM25Index.load(bm25_path(slug))
+@lru_cache(maxsize=32)
+def _bm25(slug: str, generation: int, mtime: float) -> BM25Index:  # gen+mtime in key -> atomic reload after sync
+    p = bm25_path(slug, generation if generation > 0 else None)
+    if not p.with_suffix(".npz").exists():
+        p = bm25_path(slug)
+    return BM25Index.load(p)
 
 
-def bm25(slug: str) -> BM25Index | None:
-    p = bm25_path(slug).with_suffix(".npz")
-    return _bm25(slug, p.stat().st_mtime) if p.exists() else None
+def bm25(slug: str, generation: int | None = None) -> BM25Index | None:
+    if generation is None:
+        with connect() as conn:
+            row = conn.execute("SELECT active_generation FROM code.repos WHERE slug=%s", (slug,)).fetchone()
+            generation = int(row[0]) if row and row[0] else 0
+    p = bm25_path(slug, generation if generation > 0 else None).with_suffix(".npz")
+    if not p.exists():
+        p = bm25_path(slug).with_suffix(".npz")
+    return _bm25(slug, generation or 0, p.stat().st_mtime) if p.exists() else None
 
 
 def identifiers(query: str) -> list[str]:
@@ -83,6 +93,32 @@ def identifiers(query: str) -> list[str]:
     return out
 
 
+_FALLBACK_STOP = frozenset(
+    "the this that it anything something what which where who when how if a an is are of for to in on by "
+    "code file files function functions class classes method methods symbol symbols".split()
+)
+_FALLBACK_TARGET = re.compile(
+    r"\b(?:change|rename|remove|delete|break|breaks|calls?|uses?|invokes?|references?|depends\s+on|"
+    r"cover|exercise|test|tests\s+for|subclasses\s+of|implementations\s+of|derived\s+from|definition\s+of|"
+    r"where\s+is|where\s+are)\s+[`'\"]?([A-Za-z_][A-Za-z0-9_.]*)[`'\"]?",
+    re.I,
+)
+
+
+def intent_identifiers(query: str) -> list[str]:
+    """Structured identifiers first; falls back to the target token after structural intent verbs
+    (e.g. 'what breaks if I change preflight') so lowercase single-word symbol names still route cleanly."""
+    ids = identifiers(query)
+    if ids:
+        return ids
+    out: list[str] = []
+    for m in _FALLBACK_TARGET.finditer(query):
+        tok = m.group(1).strip().rstrip("?.,:")
+        if len(tok) >= 3 and tok.lower() not in _FALLBACK_STOP and tok not in out:
+            out.append(tok)
+    return out
+
+
 def classify(query: str) -> str:
     if CHANGED_RE.search(query):
         return "changed"
@@ -90,16 +126,18 @@ def classify(query: str) -> str:
         return "hotspots"
     if OUTLINE_RE.search(query):
         return "outline"
-    if SUBCLASS_RE.search(query) and identifiers(query):
+    if SUBCLASS_RE.search(query) and intent_identifiers(query):
         return "subclasses"
     if FILE_LINE.search(query) or "Traceback" in query or re.search(r'File "[^"]+", line \d+', query):
         return "trace"
-    if IMPACT_RE.search(query) and identifiers(query):
+    if IMPACT_RE.search(query) and intent_identifiers(query):
         return "impact"
-    if CALLERS_RE.search(query) and identifiers(query):
+    if CALLERS_RE.search(query) and intent_identifiers(query):
         return "callers"
     ids = identifiers(query)
     if ids and (DEFINITION_RE.search(query) or len(query.split()) <= 3):
+        return "definition"
+    if DEFINITION_RE.search(query) and intent_identifiers(query):
         return "definition"
     return "search"
 
@@ -150,13 +188,19 @@ def rerank_scores(query: str, docs: list[str]) -> list[float]:
 
 
 class CodeContext:
-    def __init__(self, slug: str):
-        self.slug = slug
+    def __init__(self, slug_or_path: str):
         with connect() as conn:
-            row = conn.execute("SELECT root FROM code.repos WHERE slug=%s", (slug,)).fetchone()
+            row = conn.execute("SELECT slug, root, active_generation FROM code.repos WHERE slug=%s", (slug_or_path,)).fetchone()
+            if not row and ("/" in slug_or_path or slug_or_path in (".", "..")):
+                from .sync import resolve_repository
+                ident = resolve_repository(slug_or_path)
+                if ident and ident.registered:
+                    row = conn.execute("SELECT slug, root, active_generation FROM code.repos WHERE slug=%s", (ident.slug,)).fetchone()
         if not row:
-            raise ValueError(f"unknown repo {slug!r}; index it with `brain add-repo`")
-        self.root = Path(row[0])
+            raise ValueError(f"unknown repo {slug_or_path!r}; index it with `brain add-repo`")
+        self.slug = row[0]
+        self.root = Path(row[1])
+        self.active_generation = int(row[2] or 0)
 
     # ------------------------------------------------------------------ lookups
     def find_symbols(self, conn, ident: str, limit: int = 5) -> list[tuple]:
@@ -225,7 +269,7 @@ class CodeContext:
         with connect() as conn:
             if intent == "callers":
                 hits: list[Hit] = []
-                for ident in identifiers(query)[:2]:
+                for ident in intent_identifiers(query)[:2]:
                     rows = self.find_symbols(conn, ident, limit=1)
                     if rows:
                         nb = self.neighbours(conn, rows[0][0], cap=50)
@@ -235,7 +279,7 @@ class CodeContext:
                 intent = "search"
             if intent in ("definition", "trace"):
                 rows = []
-                for ident in identifiers(query)[:3]:
+                for ident in intent_identifiers(query)[:3]:
                     rows += self.find_symbols(conn, ident, limit=5)
                 if rows:
                     return intent, [Hit(r[0], 1.0, ["symbol"]) for r in rows][:k]
@@ -251,16 +295,51 @@ class CodeContext:
         return [m[q] for q in qualnames if q in m]
 
     # ------------------------------------------------------------------ main entry
-    def query(self, query: str, budget_chars: int = 6000, k: int = 8, seen: dict | None = None) -> str:
+    def query(self, query: str, budget_chars: int = 6000, k: int = 8, seen: dict | None = None,
+              auto_sync: bool = False) -> str:
+        if auto_sync:
+            from .sync import synchronize
+            res = synchronize(self.slug, self.root)
+            self.active_generation = res.generation
+        else:
+            with connect() as conn:
+                row = conn.execute("SELECT active_generation FROM code.repos WHERE slug=%s", (self.slug,)).fetchone()
+                if row:
+                    self.active_generation = int(row[0] or 0)
         handle = _SEEN.set(seen)
         try:
             return self._query(query, budget_chars, k)
         finally:
             _SEEN.reset(handle)
 
+    def _classify_with_system1(self, query: str) -> str:
+        intent = classify(query)
+        if intent != "search" or os.getenv("BRAIN_SYS1_SEARCH", "0") != "1":   # off: +770 ms, 0 of 8 intents changed (EVAL.md 2026-12-13)
+            return intent
+        try:
+            from ..system1.engine import get_engine
+            eng = get_engine()
+            if not eng.config.get("enabled", True):
+                return intent
+            res = eng.predict(query, available_context=f"repo={self.slug}", task_type="routing")
+            if res.get("fallback_used") or res.get("requires_escalation"):
+                return intent
+            s1_int = res.get("intent")
+            if s1_int == "GRAPH_QUERY" and intent_identifiers(query):
+                if re.search(r"\b(break|impact|depend|affect|test)\b", query, re.I):
+                    return "impact"
+                if re.search(r"\b(call|use|refer|import|caller|usage)\b", query, re.I):
+                    return "callers"
+                return "definition"
+            if s1_int == "GRAPH_TRAVERSAL" and intent_identifiers(query):
+                return "impact"
+        except Exception:
+            pass
+        return intent
+
     def _query(self, query: str, budget_chars: int, k: int) -> str:
         t0 = time.perf_counter()
-        intent = classify(query)
+        intent = self._classify_with_system1(query)
         out: list[str] = []
         with connect() as conn:
             if intent == "trace":
@@ -332,7 +411,7 @@ class CodeContext:
     def _definition(self, conn, query: str, k: int) -> list[str]:
         out: list[str] = []
         n = 0
-        for ident in identifiers(query)[:3]:
+        for ident in intent_identifiers(query)[:3]:
             for row in self.find_symbols(conn, ident, limit=3):
                 n += 1
                 out += self._fmt_symbol(conn, row, n, snippet_lines=25 if n == 1 else 0)
@@ -342,7 +421,7 @@ class CodeContext:
 
     def _callers(self, conn, query: str, k: int) -> list[str]:
         out: list[str] = []
-        for ident in identifiers(query)[:2]:
+        for ident in intent_identifiers(query)[:2]:
             rows = self.find_symbols(conn, ident, limit=1)
             if not rows:
                 continue
@@ -374,7 +453,7 @@ class CodeContext:
 
     def _impact(self, conn, query: str) -> list[str]:
         out: list[str] = []
-        for ident in identifiers(query)[:1]:
+        for ident in intent_identifiers(query)[:1]:
             rows = self.find_symbols(conn, ident, limit=1)
             if not rows:
                 out.append(f"(no symbol matches {ident!r})")
@@ -532,7 +611,7 @@ class CodeContext:
 
     def _subclasses(self, conn, query: str) -> list[str]:
         out: list[str] = []
-        for ident in identifiers(query)[:1]:
+        for ident in intent_identifiers(query)[:1]:
             rows = self.find_symbols(conn, ident, limit=1)
             if not rows:
                 return [f"(no symbol matches {ident!r})"]
@@ -600,7 +679,7 @@ class CodeContext:
             return keys
 
         if weights.get("bm25"):
-            idx = bm25(self.slug)
+            idx = bm25(self.slug, self.active_generation)
             if idx is not None:
                 add(chunk_keys([int(cid) for cid, _ in idx.search(query, 100)]), weights["bm25"], "bm25")
         if weights.get("dense") and dense:

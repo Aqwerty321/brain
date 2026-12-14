@@ -149,13 +149,16 @@ def extra_checks() -> list[tuple[str, str, str]]:
     try:
         from .db import connect
         with connect() as conn:
-            for slug, root, head in conn.execute("SELECT slug, root, head_commit FROM code.repos WHERE slug NOT LIKE 'eval-%%' ORDER BY slug"):
+            for slug, root, head, gen, sstatus in conn.execute(
+                "SELECT slug, root, head_commit, active_generation, sync_status FROM code.repos WHERE slug NOT LIKE 'eval-%%' ORDER BY slug"
+            ):
                 if not head or not Path(root, ".git").exists():
                     continue
                 behind = _run(["git", "-C", root, "rev-list", "--count", f"{head}..HEAD"]).strip() or "?"
                 dirty = len([l for l in _run(["git", "-C", root, "status", "--porcelain"]).splitlines() if l.strip()])
-                stale = behind not in ("0", "?")
-                rows.append((f"index:{slug}", WARN if stale else OK, f"{behind} commits since index, {dirty} uncommitted files"
+                stale = behind not in ("0", "?") or sstatus != "ready"
+                rows.append((f"index:{slug}", WARN if stale else OK,
+                             f"gen={gen} ({sstatus}), {behind} commits since index, {dirty} uncommitted files"
                              + (" (brain reindex)" if stale else "")))
             q = dict(conn.execute("SELECT status, count(*) FROM brain.memory_docs GROUP BY status").fetchall())
             props = conn.execute("SELECT count(*) FROM brain.proposals WHERE status='open'").fetchone()[0]
@@ -281,7 +284,29 @@ def _mcp_row() -> list[tuple[str, str, str]]:
             note += f"; WRONG URL OR STALE TOKEN in {bad} (brain rotate-token)"
         if unknown:
             note += f"; hook matchers name tools the gateway lacks: {unknown}"
-        return [("mcp", OK if ok else FAIL, note)]
+        out_rows = [("mcp", OK if ok else FAIL, note)]
+        codex_cfg = HOME / ".codex/config.toml"
+        if codex_cfg.exists():
+            ctext = codex_cfg.read_text()
+            c_ok = "[mcp_servers.brain]" in ctext and "127.0.0.1:7777" in ctext and (not tok or tok in ctext)
+            out_rows.append(("codex-mcp", OK if c_ok else FAIL,
+                             "Codex MCP brain entry ok" if c_ok else "Codex MCP brain missing/stale token (brain mcp-install)"))
+        agy_plugin = HOME / ".gemini/config/plugins/brain/mcp_config.json"
+        if (HOME / ".gemini/config").exists():
+            if agy_plugin.exists():
+                atext = agy_plugin.read_text()
+                a_ok = "127.0.0.1:7777" in atext and (not tok or tok in atext) and (HOME / ".gemini/config/plugins/brain/hooks.json").exists()
+                out_rows.append(("agy-plugin", OK if a_ok else FAIL,
+                                 "Antigravity plugin brain ok" if a_ok else "Antigravity plugin missing/stale token (brain install)"))
+            else:
+                out_rows.append(("agy-plugin", WARN, "Antigravity plugin not installed (brain install)"))
+        copilot_mcp = HOME / ".copilot/mcp-config.json"
+        if (HOME / ".copilot").exists():
+            if copilot_mcp.exists() and "127.0.0.1:7777" in copilot_mcp.read_text() and (not tok or tok in copilot_mcp.read_text()):
+                out_rows.append(("copilot", OK, "Copilot MCP brain entry ok"))
+            else:
+                out_rows.append(("copilot", WARN, "Copilot MCP brain missing/stale (brain mcp-install)"))
+        return out_rows
     except Exception as e:
         return [("mcp", WARN, f"cannot check: {e}")]
 
@@ -358,7 +383,19 @@ def run(verbose: bool = True) -> int:
     # system
     vm = _run(["memory_pressure", "-Q"]).strip().splitlines()
     print(f"  {'system':10s} {OK:15s} {vm[-1] if vm else ''}; disk free {shutil.disk_usage(HOME).free/1e9:.0f} GB")
-    # omlx loaded models
+    # omlx loaded models + system1 status
+    ok_s1, body_s1 = http_ok("http://127.0.0.1:8011/health")
+    if ok_s1:
+        try:
+            s1 = json.loads(body_s1 if body_s1.endswith("}") else _fetch("http://127.0.0.1:8011/health"))
+            mlx_st = s1.get("mlx") or {}
+            print(
+                f"  {'system1':10s} {OK:15s} {s1.get('model_id') or '-'} "
+                f"({s1.get('quantization') or 'unloaded'}, text_only={s1.get('text_only')}, "
+                f"rss={s1.get('rss_mb')} MB, mlx_peak={mlx_st.get('peak_mb')} MB, served={s1.get('requests_served', 0)})"
+            )
+        except Exception:
+            pass
     ok, body = http_ok("http://127.0.0.1:8000/v1/models")
     if ok:
         try:

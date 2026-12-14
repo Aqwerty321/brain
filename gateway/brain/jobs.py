@@ -88,19 +88,16 @@ def lease(job: str, wait_s: float = 0.0, pressure_wait_s: float = 600.0, who: st
 
 
 def refresh_repo(root: Path, slug: str, who: str = "gateway", wait_s: float = 0.0) -> dict | None:
-    """Incremental reindex, docs and missing vectors for one repo, under the lease. None when the lease stayed busy
-    (the nightly job refreshes every repo anyway)."""
-    from .code.indexer import index_repo
+    """Incremental reindex, docs and missing vectors for one repo, under the lease + single-flight sync.
+    None when the lease stayed busy (the nightly job refreshes every repo anyway)."""
+    from .code.sync import synchronize
     from .docs.store import index_repo_docs
-    from .models import cfg
     try:
         with lease(f"refresh:{slug}", wait_s=wait_s, who=who):
-            rep = index_repo(root, slug=slug, verbose=False)
+            res = synchronize(slug, root, include_embeddings=True)
             index_repo_docs(root, slug)
-            if cfg().get("locked"):
-                from .code.embed import embed_repo
-                embed_repo(slug, verbose=False)
-            return {"repo": slug, "files_changed": rep.files_changed}
+            changed = res.report.files_changed if res.report else 0
+            return {"repo": slug, "files_changed": changed, "generation": res.generation, "sync_mode": res.sync_mode}
     except Busy as e:
         log.info("refresh skipped: %s", e)
         return None

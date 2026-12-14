@@ -112,3 +112,23 @@ def test_gitleaks_catches_what_brains_patterns_miss(tmp_path):
     out = json.loads(r.body)["hookSpecificOutput"]
     assert out["permissionDecision"] == "deny" and "gitleaks:gitlab-pat" in out["permissionDecisionReason"]
     assert "glpat-" not in out["permissionDecisionReason"]                  # the reason never carries the secret
+
+
+def test_the_commit_gate_honors_the_gitleaks_path_allowlist(tmp_path):
+    """Fixtures that are secret-shaped on purpose live in files .gitleaks.toml allowlists; brain's own patterns skip
+    those paths too (the user's choice, 2026-12-14). Any other file with the same line is still denied."""
+    import json
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "tests").mkdir()
+    line = "API" + "_KEY = '" + "q7" * 10 + "'\n"
+    (tmp_path / "tests" / "test_fixture.py").write_text(line)
+    (tmp_path / ".gitleaks.toml").write_text("[allowlist]\npaths = ['''tests/test_fixture\\.py''']\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
+    commit = " ".join(["git", "commit", "-m", "'fixtures'"])
+    hook = {"session_id": "pytest-gate", "cwd": str(tmp_path), "tool_name": "Bash", "tool_input": {"command": commit}}
+    assert b"deny" not in asyncio.run(server.hook_pre_tool(hook)).body
+    (tmp_path / "app.py").write_text(line)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "app.py"], check=True)
+    out = json.loads(asyncio.run(server.hook_pre_tool(hook)).body)["hookSpecificOutput"]
+    assert out["permissionDecision"] == "deny" and "app.py" in out["permissionDecisionReason"]

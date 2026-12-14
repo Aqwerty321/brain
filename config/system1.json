@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "enabled": true,
+  "family": "startlux",
+  "model_id": "startlux-models/StartLux-Decision-v1.1-4B-Instant-MLX-4bit",
+  "license": "Apache-2.0",
+  "text_only": true,
+  "worker_url": "http://127.0.0.1:8011",
+  "worker_auto_start": false,
+  "timeout_ms": 8000,
+  "preload": false,
+  "none_check": true,
+  "calibration_source": "eval/data/system1/train_calib.jsonl",
+  "calibration_temperature": 1.15,
+  "confidence_threshold": 0.52,
+  "near_tie_delta": 0.08,
+  "none_prob_threshold": 0.2,
+  "memory_prob_threshold": 0.35,
+  "max_state_tokens": 8192,
+  "high_consequence_intents": [
+    "MEMORY_DELETE",
+    "MEMORY_UPDATE"
+  ],
+  "escalation_intents": [
+    "CLARIFICATION_REQUIRED",
+    "CONTEXT_SUMMARISATION"
+  ],
+  "alternative_models": {
+    "higher_calibration_8bit": {
+      "family": "startlux",
+      "model_id": "startlux-models/StartLux-Decision-v1.1-4B-Instant-MLX-8bit",
+      "text_only": true
+    },
+    "long_context_prefix_cache": {
+      "family": "kev-pointer",
+      "model_id": "AbstractFramework/kev-4b-mlx-4bit",
+      "text_only": true
+    }
+  },
+  "idle_unload_s": 600
+}

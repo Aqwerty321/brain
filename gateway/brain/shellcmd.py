@@ -263,7 +263,12 @@ def viewed_files(cmd: str, cwd: str) -> list[tuple[str, int | None, int | None]]
     """Files this command line shows (cat, head, tail, nl, bat, less, `sed -n 'A,Bp'`): [(absolute path, start, end)],
     following `cd` within the line. Read evidence for Bash, the way Read calls are. Globs, variables and redirections
     are skipped; `sed -i` edits rather than shows."""
-    out: list[tuple[str, int | None, int | None]] = []
+    return [(p, s, e) for p, s, e, _ in viewed_ranges(cmd, cwd)]
+
+
+def viewed_ranges(cmd: str, cwd: str) -> list[tuple[str, int | None, int | None, str]]:
+    """viewed_files plus the reader (cat, sed, head, ...): head/tail show a part whose lines the parser doesn't know."""
+    out: list[tuple[str, int | None, int | None, str]] = []
     here: str | None = cwd
     for seg in segments(_strip_data_heredocs(cmd or "")):
         name, args = _words(seg)
@@ -309,7 +314,7 @@ def viewed_files(cmd: str, cwd: str) -> list[tuple[str, int | None, int | None]]
         for f in files[:5]:
             f = os.path.expanduser(f)
             if os.path.isabs(f) or here is not None:
-                out.append((os.path.normpath(os.path.join(here or "/", f)), start, end))
+                out.append((os.path.normpath(os.path.join(here or "/", f)), start, end, name))
     return out
 
 
@@ -327,3 +332,24 @@ def failure_excerpt(cmd: str, out: str) -> str | None:
     if not out or only_viewers(cmd) or not FAILURE_LINE.search(out):
         return None
     return "\n".join(line for line in out.splitlines() if FAILURE_DETAIL.search(line))[-600:] or None
+
+
+SEARCHERS = frozenset("grep egrep fgrep rg ag ack find fd".split())
+
+
+def searches_code(cmd: str) -> bool:
+    """A text or file-name search over a tree: grep -r/-R, rg, ag, ack, find, fd, git grep. A grep over one named file
+    or over piped input is not a search of the codebase."""
+    for seg in segments(_strip_data_heredocs(cmd or "")):
+        name, args = _words(seg)
+        if name == "git" and args[:1] == ["grep"]:
+            return True
+        if name not in SEARCHERS:
+            continue
+        if name in ("grep", "egrep", "fgrep"):
+            flags = "".join(a[1:] for a in args if a.startswith("-") and not a.startswith("--"))
+            if "r" in flags or "R" in flags or any(a in ("--recursive", "--dereference-recursive") for a in args):
+                return True
+            continue
+        return True
+    return False

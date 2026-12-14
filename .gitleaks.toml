@@ -4,7 +4,7 @@
 useDefault = true
 
 [allowlist]
-description = "brain: redaction test fixtures; the local model server's placeholder API key; model names"
-paths = ['''gateway/tests/test_redact\.py''']
+description = "brain: redaction and lifecycle test fixtures; the local model server's placeholder API key; model names"
+paths = ['''gateway/tests/test_redact\.py''', '''gateway/tests/test_graphkv_lifecycle\.py''']
 regexTarget = "line"
 regexes = ['''(?i)_API_KEY=local\b''', '''(?i)HINDSIGHT_API_[A-Z_]*MODEL=''']

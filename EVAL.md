@@ -415,6 +415,90 @@ Measured on the brain repo through the MCP gateway, with an uncached query and o
 - Hooks never call the models, so their 3–8 s timeouts are unaffected.
 - `brain doctor` now picks the peak budget only when an LLM is loaded; the embedder and reranker count as steady.
 
+## Context economy, and a review of antigravity's System 1 changes (2026-12-13)
+
+**What spent the plan window.** One stratakinesis session (`4029d705`, 96 MB transcript) ran 196 subagents through workflows. Measured from its subagent transcripts:
+
+| | |
+|---|---|
+| Tool calls | 13,485, of which Bash 10,796 (grep 5,949 · head 5,330 · sed -n 3,192 · cat 1,544) and Read 837 |
+| Tool output that entered subagent contexts | 112.9M characters (~28M tokens) |
+| Re-reads of a file inside the same agent | 3,341 |
+| Files read by many agents | session.py 79 · AGENTS.md 51 · document.py 44 · serve.py 43 · editor.js 36 |
+| brain calls | about a dozen (code_context, recall, retain) |
+
+**What changed** (`brain/economy.py`, migration 0014, hooks re-installed):
+- `SubagentStart`: every subagent, workflow agents included, starts with an economy brief. It covers brain first, line ranges, no re-reads, no re-opening instruction files, and compact `path:line` reports, plus the repo slug, the test command and the files siblings already read. Verified live: a test subagent's context contained the brief.
+- PreToolUse Read/Bash notes:
+  - a re-read of an unchanged range in the same context;
+  - a whole read of a source file over 400 lines (suggests an outline, then ranges);
+  - a file 2+ other agents of the session already read;
+  - 6 repo searches with no brain call.
+
+  Each fires once per context and file. They are advisory only, because Claude Code can clear old tool results.
+- PreToolUse Agent/Task/Workflow: the orchestrator gets the fan-out rules (once an hour), and the session's totals once it passes 8 subagents or 1.5M characters. Verified live.
+- PostToolUse records reads (with mtime) and output volume per context in `brain.read_log` / `brain.agent_volume`.
+- The global CLAUDE.md and Codex AGENTS.md gained a "Context economy" section.
+
+**Antigravity's changes, checked** (uncommitted on 2026-12-13: System 1 decision model, `brain_prepare`, GraphKV lifecycle/sync, migration 0013):
+
+| Check | Result |
+|---|---|
+| Tests | 198 passed (206 with the economy tests and one regression test) |
+| `code_context` | **Broken**: `search.py` used `os` without importing it, so every search-intent query raised `NameError` (lint F821). Fixed and pinned by a test. The evals didn't catch it, because they call `rank()`, not `query()`. |
+| Code eval (153 q) | nDCG@10 0.852, MRR 0.825: identical to the 2026-12-06 baseline. The indexer rewrite holds. |
+| Recall sets | graphkv unchanged. stratakinesis hit@1 0.78 → 0.74, ceiling 0.96 → 1.00. brain hit@3 0.69 → 0.61, MRR 0.60 → 0.58 (its index now includes the uncommitted new modules). |
+| System 1 in `code_context` search | +770 ms per query (p50 503 → 1,270 ms) and the intent changed on 0 of 8 queries. **Off by default now** (`BRAIN_SYS1_SEARCH=1` turns it on). |
+| System 1 worker auth | Accepted predict/reload/unload without a token: the token file it read doesn't exist. It now reads `BRAIN_TOKEN` from `config/secrets.env` (401 without it; the gateway's calls still work). |
+| `brain_prepare` coverage | `sufficient (0.92)` means "fresh spans exist for the named targets", not full coverage. Its directive said "skip redundant reads"; it now says to use those spans and read only the ranges you'll edit. |
+| Token-savings benchmark (`workflow_bench_*.json`) | Simulated, not measured: the "vanilla" agent's 123k tokens run in 20 ms. Not evidence of savings. |
+| System 1 accuracy | Measured on a synthetic 160-item set built by the same change: intent 0.85, GraphKV op 0.55, requires-memory 0.74. The `NO_MEMORY_REQUIRED` route skips memory entirely, so about 1 in 4 wrong "needs memory" calls can drop context. |
+| RAM | System 1 is always resident (2.7 GB). `brain doctor` RAM **FAIL**: 12.01 GB steady vs the 12 GB budget, 18.9 GB sum of peaks vs 18. |
+| Disk | 4 decision models downloaded (~15 GB in the HF cache); 1 is configured. |
+
+## System 1 on real data, on demand (2026-12-14)
+
+All of this was measured under the new benchmarking rule:
+- coding finished and tests passed first;
+- `brain pause`, with `brain quiet-check` reporting 74–75% memory free;
+- each measurement run by a cheap (haiku) subagent with a fixed script;
+- `brain resume` afterwards.
+
+**On demand.** The worker loads the model on the first request and unloads it after `idle_unload_s` (600, in `config/system1.json`).
+
+| State | Footprint | Latency (one question) |
+|---|---|---|
+| Idle, nothing loaded | 0.04 GB | — |
+| First call (loads the model) | 2.77 GB | 1,377 ms |
+| Warm | 2.77 GB | p50 109 ms, max 113 ms |
+| After unload | 0.26 GB | — |
+
+The idle unload was also verified on its own timer: with a 40 s TTL, the model left after 120 s and the footprint went from 2.7 GB to 0.3 GB.
+
+**Routing on real queries** (`brain_eval.route_real`): 81 distinct queries agents actually sent to recall, code_context and brain_prepare. Every one wanted retrieval.
+
+| | Value |
+|---|---|
+| Plans that skip every arm (unguarded) | **26 of 81 (32%)**, confidence 0.33–0.72, 18 of them escalated. One was a bare symbol name, `_after_tool`. |
+| Wrong skips with the guard (no pruning below confidence 0.85 or when escalated) | **0** |
+| Mean confidence · escalation rate | 0.52 · 47% |
+| Latency (4 questions, in-process) | load 1.1 s, p50 762 ms, p95 812 ms |
+
+The guard (`router.guard_plan`) is in `brain_prepare`. System 1's answer stays in the packet as advice.
+
+**Brief scope** (`brain_eval.brief_scope`): can a subagent's brief predict how much it will read? Tested on 247 real subagents (128M characters); "expensive" means the top quartile, ≥ 464k characters.
+
+| Scorer | AUROC (expensive) | Spearman (scope vs chars) | Flagged | Precision of flags (base rate 0.25) | ms/brief |
+|---|---|---|---|---|---|
+| Heuristic (anchors) | 0.32 | +0.15 | 34% | 0.19 | 0.3 |
+| System 1 | 0.35 | +0.09 | 56% | 0.19 | 574 |
+
+Both scorers are below chance. Briefs that name more files and lines lead to *more* reading, because detailed briefs are the big implementation tasks: how much an agent reads follows its task size, not how vague its brief is. The open-ended-brief note is therefore **off by default** (`brief_scope_scorer` in `config/brain.json`); the fan-out rules and session totals stay.
+
+**Not tuned further.** StartLux's head (letter-token readout) has no training code here, and the only labels it was evaluated on are synthetic. On real data the lever was the guard, not more training. A real labelled set would come from `route_real` rows judged against what the agent used next (`brain.evidence_use`).
+
+**Memory pressure found along the way.** oMLX held 12.1 GB with only the 4.4 GB embedder loaded. A 9B unload at 05:54 hit concurrent embedding requests ("settle indeterminate under concurrent activity") and never released about 7.7 GB. The Mac swapped, and oMLX stopped answering: a test run hung 16 minutes on it, and two code-search transactions sat open for 47 minutes. `brain pause`/`resume` cleared it, taking the Mac from 24% to 75% memory free. Not fixed yet: a guard that restarts oMLX when its footprint far exceeds its loaded models while idle.
+
 ## Self-eval (automatic: `brain eval all --record`, weekly in the nightly job)
 
 | Date | Suite | Set | Result | p50 / p95 ms |
@@ -433,3 +517,9 @@ Measured on the brain repo through the MCP gateway, with an uncached query and o
 | 2026-11-29 | recall | stratakinesis 27 q (balanced) | hit@1 0.81 · hit@3 0.89 · MRR 0.86 · ceiling 0.96 | 558 / 584 |
 | 2026-11-29 | docs | eval-stratakinesis 41 q | hit@1 0.58 · hit@3 0.78 · MRR 0.70 | 2.0 / - |
 | 2026-11-29 | usage | last 7 d, 6 of 7 retrievals judgeable | used@1 0.50 · used@3 0.50 · used@any 0.50 · MRR 0.50, 3 misses | - |
+| 2026-12-06 | code | eval-stratakinesis 153 q | recall@10 0.935 · nDCG@10 0.852 · MRR 0.825 · route 1.00 | 172.7 / 1238.8 |
+| 2026-12-06 | recall | brain 26 q (balanced) | hit@1 0.46 · hit@3 0.69 · MRR 0.60 · ceiling 0.92 | 428 / 452 |
+| 2026-12-06 | recall | graphkv 26 q (balanced) | hit@1 0.77 · hit@3 0.89 · MRR 0.82 · ceiling 1.00 | 387 / 402 |
+| 2026-12-06 | recall | stratakinesis 27 q (balanced) | hit@1 0.78 · hit@3 0.89 · MRR 0.84 · ceiling 0.96 | 420 / 443 |
+| 2026-12-06 | docs | eval-stratakinesis 41 q | hit@1 0.54 · hit@3 0.63 · MRR 0.63 | 2.3 / - |
+| 2026-12-06 | usage | last 7 d, 34 of 40 retrievals judgeable | used@1 0.32 · used@3 0.47 · used@any 0.59 · MRR 0.41, 14 misses | - |

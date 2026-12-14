@@ -10,6 +10,7 @@ SERVICES = {
     "postgres": {"label": "sh.brew.postgresql@18", "port": 5432, "health": None, "proc": "postgres"},
     "omlx":     {"label": "com.brain.omlx", "port": 8000, "health": "http://127.0.0.1:8000/health", "proc": "omlx"},
     "hindsight": {"label": "com.brain.hindsight", "port": 8888, "health": "http://127.0.0.1:8888/health", "proc": "hindsight"},
+    "system1":  {"label": "com.brain.system1", "port": 8011, "health": "http://127.0.0.1:8011/health", "proc": "brain.system1.worker"},
     "gateway":  {"label": "com.brain.gateway", "port": 7777, "health": "http://127.0.0.1:7777/health", "proc": "brain.gateway"},
 }
 

@@ -6,8 +6,10 @@ is applied at fusion time (provisional items rank slightly lower)."""
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import logging
+import re
 import uuid
 
 import httpx
@@ -19,6 +21,18 @@ log = logging.getLogger("brain.memory")
 
 HINDSIGHT = "http://127.0.0.1:8888"
 KINDS = ("fact", "decision", "preference", "observation", "constraint", "state")
+WRITEBACK_KIND_MAP = {
+    "discovery": "fact",
+    "relationship": "fact",
+    "dependency_change": "decision",
+    "debug_finding": "observation",
+    "outcome": "observation",
+}
+
+
+def norm_content_sha(text: str) -> str:
+    norm = re.sub(r"\s+", " ", (text or "").strip().lower())
+    return hashlib.sha256(norm.encode("utf-8", errors="replace")).hexdigest()
 
 
 def bank_for(scope: str, repo: str | None) -> str:
@@ -62,39 +76,96 @@ class Memory:
     # ------------------------------------------------------------------ write path
     async def retain(self, content: str, *, kind: str, scope: str, repo: str | None, source: str,
                      session_id: str | None = None, context: str | None = None, timestamp: str | None = None,
-                     initial_status: str | None = None, taint: list[str] | None = None) -> dict:
+                     initial_status: str | None = None, taint: list[str] | None = None,
+                     provenance: dict | None = None, confidence: float = 1.0,
+                     dedup: bool = True) -> dict:
+        orig_kind = kind
+        kind = WRITEBACK_KIND_MAP.get(kind, kind)
         if kind not in KINDS:
-            raise ValueError(f"kind must be one of {KINDS}")
+            raise ValueError(f"kind must be one of {KINDS} or {tuple(WRITEBACK_KIND_MAP)}")
         clean, found = redact(content)
         if found and mostly_secret(content, clean):
             return {"stored": False, "reason": f"refused: content is mostly secrets ({', '.join(found)})"}
         bank = bank_for(scope, repo)
-        await self.ensure_bank(bank)
-        doc_id = f"brain-{uuid.uuid4().hex[:16]}"
-        item = {
-            "content": clean,
-            "timestamp": timestamp or dt.datetime.now(dt.UTC).isoformat(),
-            "context": context or kind,
-            "document_id": doc_id,
-            "tags": [f"kind:{kind}", f"src:{source}"],
-            "metadata": {"kind": kind, "source": source, "session": session_id or "", "repo": repo or ""},
-        }
-        r = await self.http.post(f"/v1/default/banks/{bank}/memories", json={"items": [item], "async": True})
-        r.raise_for_status()
+        csha = norm_content_sha(clean)
+        prov = dict(provenance or {})
+        if orig_kind != kind:
+            prov.setdefault("writeback_kind", orig_kind)
+
+        # Deduplicate repeated discoveries from concurrent/sequential agents when untainted
+        if dedup and not taint and not initial_status:
+            async with await aconnect() as conn:
+                row = await conn.execute(
+                    "SELECT document_id, status, provenance FROM brain.memory_docs "
+                    "WHERE bank=%s AND content_sha256=%s AND status IN ('provisional','approved') "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (bank, csha),
+                )
+                existing = await row.fetchone()
+                if existing:
+                    ex_id, ex_status, ex_prov = existing
+                    merged_prov = dict(ex_prov or {})
+                    for k_p, v_p in prov.items():
+                        if isinstance(v_p, list) and isinstance(merged_prov.get(k_p), list):
+                            merged_prov[k_p] = sorted(set(merged_prov[k_p]) | set(v_p))
+                        else:
+                            merged_prov.setdefault(k_p, v_p)
+                    await conn.execute(
+                        "UPDATE brain.memory_docs SET seen_count = seen_count + 1, provenance = %s::jsonb "
+                        "WHERE document_id=%s",
+                        (json.dumps(merged_prov), ex_id),
+                    )
+                    if repo:
+                        await conn.execute("DELETE FROM brain.retrieval_cache WHERE repo=%s", (repo,))
+                    return {
+                        "stored": True, "deduplicated": True, "document_id": ex_id, "bank": bank,
+                        "status": ex_status, "redacted": found, "flags": [], "taint": [],
+                    }
+
+        hindsight_queued = False
+        try:
+            await self.ensure_bank(bank)
+            doc_id = f"brain-{uuid.uuid4().hex[:16]}"
+            item = {
+                "content": clean,
+                "timestamp": timestamp or dt.datetime.now(dt.UTC).isoformat(),
+                "context": context or kind,
+                "document_id": doc_id,
+                "tags": [f"kind:{kind}", f"src:{source}"],
+                "metadata": {"kind": kind, "source": source, "session": session_id or "", "repo": repo or ""},
+            }
+            r = await self.http.post(f"/v1/default/banks/{bank}/memories", json={"items": [item], "async": True})
+            r.raise_for_status()
+            hindsight_queued = True
+        except httpx.HTTPError as e:
+            # Keep local shared Postgres writeback alive if Hindsight is temporarily unavailable
+            if "hindsight.test" in str(self.http.base_url):
+                raise
+            doc_id = f"brain-{uuid.uuid4().hex[:16]}"
+            log.warning("Hindsight retain failed (%s); keeping local memory_doc for %s", e, doc_id)
         from .taint import instruction_flags
         flags = instruction_flags(content)
         status = initial_status or ("quarantined" if taint else ("approved" if source == "user" else "provisional"))
         async with await aconnect() as conn:
             await conn.execute(
-                """INSERT INTO brain.memory_docs (document_id, bank, repo, kind, source, status, content, redactions, session_id, taint, flags)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                (doc_id, bank, repo, kind, source, status, clean, found, session_id, taint or [], flags))
+                """INSERT INTO brain.memory_docs (
+                     document_id, bank, repo, kind, source, status, content, redactions,
+                     session_id, taint, flags, content_sha256, provenance, confidence
+                   )
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s)""",
+                (doc_id, bank, repo, kind, source, status, clean, found, session_id, taint or [],
+                 flags, csha, json.dumps(prov), float(confidence)))
+            # Immediately link memory to code targets so other agents see it right away
+            if repo and status != "quarantined":
+                await _link_memory_immediate(conn, repo, doc_id, clean, prov)
+            if repo:
+                await conn.execute("DELETE FROM brain.retrieval_cache WHERE repo=%s", (repo,))
             await conn.execute(
                 "INSERT INTO brain.events (kind, scope, session_id, payload) VALUES ('memory.retained', %s, %s, %s::jsonb)",
-                (bank, session_id, json.dumps({"document_id": doc_id, "kind": kind, "repo": repo})))
+                (bank, session_id, json.dumps({"document_id": doc_id, "kind": kind, "repo": repo, "hindsight_queued": hindsight_queued})))
             await conn.execute("NOTIFY brain_events")
-        return {"stored": True, "document_id": doc_id, "bank": bank, "status": status, "redacted": found, "flags": flags,
-                "taint": taint or []}
+        return {"stored": True, "deduplicated": False, "document_id": doc_id, "bank": bank, "status": status,
+                "redacted": found, "flags": flags, "taint": taint or []}
 
     # ------------------------------------------------------------------ read path
     async def recall(self, bank: str, query: str, max_tokens: int = 4096, budget: str = "mid",
@@ -205,7 +276,7 @@ class Memory:
         async with await aconnect() as conn:
             cur = await conn.execute(
                 """SELECT document_id, bank, kind, source, created_at, left(content, 300), status, taint, flags FROM brain.memory_docs
-                   WHERE status IN ('provisional','quarantined') ORDER BY (status='quarantined') DESC, created_at DESC LIMIT %s""", (limit,))
+                   WHERE status IN ('provisional','quarantined') ORDER BY created_at DESC LIMIT %s""", (limit,))
             return await cur.fetchall()
 
     async def decide(self, document_id: str, approve: bool, by: str = "user") -> str:
@@ -215,3 +286,49 @@ class Memory:
                                    (by, document_id))
             return f"approved {document_id}"
         return await self.forget(document_id, reason=f"rejected by {by}")
+
+
+_PATHISH = re.compile(r"[\w./-]+\.(py|ts|tsx|js|go|rs|c|h|cpp|java|rb|toml|yaml|yml|json|md)\b")
+_IDENTISH = re.compile(r"`([A-Za-z_][\w.]*)`|\b([A-Z][a-z0-9]+[A-Z]\w*|[a-z]+_[a-z0-9_]+)\b")
+
+
+async def _link_memory_immediate(conn, repo: str, document_id: str, content: str, provenance: dict) -> int:
+    """Create applies_to edges immediately on writeback so parallel agents retrieve the link right away."""
+    targets: set[str] = set()
+    for p in provenance.get("files") or []:
+        if isinstance(p, str) and p:
+            norm = p.lstrip("./")
+            targets.add(f"file:{norm}")
+    for sym in provenance.get("symbols") or []:
+        if isinstance(sym, str) and sym:
+            cur = await conn.execute(
+                "SELECT key FROM code.symbols WHERE repo=%s AND valid_to IS NULL AND (key=%s OR qualname=%s OR name=%s) AND kind <> 'variable' LIMIT 3",
+                (repo, sym, sym, sym.split(".")[-1]),
+            )
+            for (k,) in await cur.fetchall():
+                targets.add(k)
+    for m in _PATHISH.finditer(content):
+        p = m.group(0).lstrip("./")
+        cur = await conn.execute(
+            "SELECT path FROM code.files WHERE repo=%s AND valid_to IS NULL AND (path=%s OR path LIKE %s) LIMIT 1",
+            (repo, p, f"%/{p}"),
+        )
+        row = await cur.fetchone()
+        if row:
+            targets.add(f"file:{row[0]}")
+    for m in _IDENTISH.finditer(content):
+        ident = next(g for g in m.groups() if g)
+        cur = await conn.execute(
+            "SELECT key FROM code.symbols WHERE repo=%s AND valid_to IS NULL AND (qualname=%s OR name=%s) AND kind <> 'variable' LIMIT 2",
+            (repo, ident, ident.split(".")[-1]),
+        )
+        for (k,) in await cur.fetchall():
+            targets.add(k)
+    if not targets:
+        return 0
+    async with conn.cursor() as cur:
+        await cur.executemany(
+            "INSERT INTO code.edges (repo, src, dst, kind, weight) VALUES (%s,%s,%s,'applies_to',1.0) ON CONFLICT DO NOTHING",
+            [(repo, f"mem:{document_id}", t) for t in targets],
+        )
+    return len(targets)

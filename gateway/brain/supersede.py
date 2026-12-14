@@ -27,7 +27,22 @@ NEW ({new_date}): {new}
 Reply with JSON only: {{"replaces": true or false, "why": "<one short sentence>"}}"""
 
 
-def judge(old: str, new: str, old_date: str = "", new_date: str = "") -> tuple[bool, str]:
+def judge(old: str, new: str, old_date: str = "", new_date: str = "", use_system1: bool = True) -> tuple[bool, str]:
+    if use_system1:
+        try:
+            from .system1.engine import get_engine
+            eng = get_engine()
+            if eng.config.get("enabled", True):
+                s1 = eng.predict(
+                    f"OLD ({old_date}): {old[:1500]}\n\nNEW ({new_date}): {new[:1500]}",
+                    task_type="supersede_check",
+                )
+                if not s1.get("requires_escalation") and not s1.get("fallback_used"):
+                    replaces = s1.get("graphkv_operation") == "MEMORY_UPDATE_REQUIRED"
+                    return replaces, f"system1 ({s1.get('reason_code')}, conf={s1.get('confidence', 0):.2f})"
+        except Exception as e:
+            log.debug("system1 supersede pre-check failed, escalating to LLM: %s", e)
+
     llm = cfg()["extraction_llm"]
     body = {"model": llm["model"], "temperature": 0, "max_tokens": 120,
             "messages": [{"role": "user", "content": PROMPT.format(old=old[:1500], new=new[:1500], old_date=old_date, new_date=new_date)}],
