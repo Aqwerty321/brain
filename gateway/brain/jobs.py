@@ -58,9 +58,10 @@ def holder(conn) -> tuple[str, str, int] | None:
 
 
 @contextlib.contextmanager
-def lease(job: str, wait_s: float = 0.0, pressure_wait_s: float = 600.0, who: str = "gateway"):
+def lease(job: str, wait_s: float = 0.0, pressure_wait_s: float = 600.0, who: str = "gateway", pressure: bool = True):
     """Hold the heavy-job lease for the body. Waits up to wait_s for another job to finish, then up to pressure_wait_s
-    for memory pressure below critical; raises Busy otherwise. Yields the brain.jobs id."""
+    for memory pressure below critical; raises Busy otherwise. Yields the brain.jobs id. pressure=False skips the
+    pressure wait, for a job that relieves pressure (the oMLX restart in omlx_guard)."""
     conn = connect(autocommit=True)
     try:
         deadline = time.monotonic() + wait_s
@@ -71,7 +72,7 @@ def lease(job: str, wait_s: float = 0.0, pressure_wait_s: float = 600.0, who: st
             time.sleep(min(5.0, max(0.05, deadline - time.monotonic())))
         jid = None
         try:
-            if not wait_for_normal(pressure_wait_s):
+            if pressure and not wait_for_normal(pressure_wait_s):
                 raise Busy(f"{job}: memory pressure stayed {LEVELS.get(pressure_level(), '?')} for {pressure_wait_s:.0f} s")
             jid = conn.execute("INSERT INTO brain.jobs (job, who, pid) VALUES (%s,%s,%s) RETURNING id",
                                (job, who, os.getpid())).fetchone()[0]

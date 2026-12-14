@@ -416,6 +416,8 @@ async def lifespan(_server):
     STATE["memory"] = Memory()
     stop = asyncio.Event()
     task = asyncio.create_task(run_forever(stop))
+    from . import omlx_guard
+    guard = asyncio.create_task(omlx_guard.run_forever(stop))   # restarts oMLX when it strands memory after an unload
 
     async def _reconcile():
         try:
@@ -430,6 +432,7 @@ async def lifespan(_server):
     finally:
         stop.set()
         await task
+        await guard
         await STATE["models"].close()
         await STATE["memory"].close()
 

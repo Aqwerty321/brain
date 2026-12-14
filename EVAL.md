@@ -399,6 +399,22 @@ hit@1 (0.50 → 0.46, MRR 0.610 → 0.599), and stratakinesis gets back the rece
 0.93). Coverage is still partial (brain 56 of 132 sections, stratakinesis 163 of 384); the weekly self-eval re-checks
 once the nightly job has summarised the rest.
 
+## oMLX memory guard (2026-12-14)
+
+Why: on 2026-12-14 (see "System 1 on real data, on demand") oMLX unloaded `qwen3.5-9b-4bit` on its TTL while embedding requests were in flight. The engine pool skipped its settle step and kept about 7.7 GB of GPU memory. The process sat at 12.1 GB with only the 4.4 GB embedder loaded, the Mac swapped, a pytest run hung 16 minutes and code-search transactions stayed open 47 minutes. Only a restart gives that memory back.
+
+The guard (`gateway/brain/omlx_guard.py`, a gateway background task):
+
+- Every 2 minutes it checks whether oMLX is idle: no active, waiting or loading requests in `/api/status`, the request counter unchanged since the last check, and every model's `last_access` older than 5 minutes.
+- When idle, it compares the process-tree `phys_footprint` with the sum of the loaded models' `actual_size` (`/v1/models/status`) plus 2.5 GiB of slack.
+- An excess on two idle checks in a row restarts oMLX (`launchctl kickstart -k gui/$UID/com.brain.omlx`). It re-checks idleness just before, takes the heavy-job lease (so it never cuts an index or nightly run short; it skips the pressure wait, since the restart relieves pressure), and restarts at most once per 30 minutes.
+- The restart is logged, recorded in `brain.jobs` as `omlx-restart`, and shown on the `omlx-guard` row of `brain doctor` with the live footprint against the loaded models.
+- Thresholds can be overridden in `config/models.json` under `"omlx_guard"` (`enabled`, `check_s`, `idle_s`, `slack_gb`, `strikes`, `cooldown_s`).
+
+Slack, measured (process tree `phys_footprint` vs loaded `actual_size`, all three models loaded, idle): 12.12 vs 11.16 GiB, and 11.89 vs 11.40 GiB a few minutes later, so a healthy server carries 0.5 to 1 GiB over its weights. 2.5 GiB leaves room for KV caches and MLX's buffer cache; the incident's excess over slack was about 5.4 GiB.
+
+Not done: vendored oMLX is unpatched. A fix to the settle step would need a reproduction of the concurrent unload, and the restart already returns the memory 7 to 9 minutes after oMLX goes idle. Tests: `gateway/tests/test_omlx_guard.py` (decision logic on fake status and footprint values, plus the lease and kickstart path with both faked). No live restart was triggered for this entry.
+
 ## Retrieval models on demand (2026-12-05)
 
 The user's choice: the embedder and reranker are no longer pinned. oMLX loads them on the first request and unloads each after 10 idle minutes (`ttl_seconds` 600; `brain lock-models --retrieval-ttl`). The extraction LLM keeps its 5-minute unload.
