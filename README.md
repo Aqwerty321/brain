@@ -1,104 +1,178 @@
-# brain: Claude's local memory and code navigator
+# brain
 
-A fully local retrieval and memory system that Claude Code uses while it works: long-term memory, precise code navigation, document trees, continuity across compaction, and deployment-safety context. Everything runs on this Mac and binds to 127.0.0.1. After setup, only Claude Code itself talks to the internet.
+**Local memory, code navigation and guardrails for AI coding agents, running on one 24 GB Mac.**
 
+Coding agents forget what was decided yesterday, grep their way around a codebase they have already read, and will say "done" without running the tests. brain is the layer I run underneath mine to fix that. It is a single MCP server, plus a set of hooks, that gives Claude Code, Codex and other MCP clients the same long-term memory, the same precise code graph and the same safety rules.
+
+Every model it uses runs locally on Apple silicon, and every service binds to `127.0.0.1`. It currently serves five repositories, including its own.
+
+| | Measured result |
+|---|---|
+| **Code search** | nDCG@10 **0.852**, recall@10 **0.935** on 153 questions; p50 140 ms, p95 527 ms |
+| **Memory recall** | right answer in the top 3 for **89%** of questions on two of three repos (58% on the third); p50 about 400–450 ms |
+| **Updated facts** | newest value ranked first in 6 of 8 LongMemEval questions, up from 3 of 8 with reranking alone |
+| **Memory use** | 1.9 GB idle, 8.0 GB with the search models loaded, 10.6 GB with the decision model too; the steady budget is 12 GB |
+| **Tests** | 226 passing |
+
+Unless a line says otherwise, the numbers here come from [EVAL.md](EVAL.md), [docs/system1.md](docs/system1.md) and `brain doctor`. EVAL.md records the method, the date and the result of each experiment, including the ones that failed.
+
+**Contents:** [What it does](#what-it-does) · [Architecture](#architecture) · [What I learned about models](#what-i-learned-about-models) · [What I learned about coding agents](#what-i-learned-about-coding-agents) · [How it was built](#how-it-was-built) · [Results in full](#results-in-full) · [Limitations](#limitations) · [Running it](#running-it)
+
+## What it does
+
+**Finds code without grep loops.** `code_context` takes a symbol, a stack trace, "what calls X", "what breaks if I change X" or a plain question. It answers with exact line ranges that have been checked against the file on disk, so the agent knows whether a span is `fresh`, `stale` or `moved`. The graph comes from real language indexers (SCIP for Python, C/C++ and Rust), with tree-sitter definitions for other languages.
+
+**Names the tests that matter.** A coverage map links each executed line to the tests that ran it: 1,772 tests and 32,560 lines for one repo, built in 68 seconds. Asking what a change could break returns the pytest IDs to run.
+
+**Remembers decisions.** `recall` searches memories, code and docs in parallel, then reranks them once. Memories have a status: anything an agent stores is *provisional* until it is approved or has gone a week without objection, and a replaced decision is kept but ranked lower.
+
+**Survives context compaction.** Before the conversation is compacted, a hook saves the plan, the files touched and the failing commands. The next context starts with them.
+
+**Holds the agent to its work.** If an agent edits code and tries to stop without running tests, it is stopped once and asked to run them or say that it didn't. A commit with a secret in the staged diff is refused. Deploys, migrations and force-pushes bring up the repo's own rules first.
+
+**Resists memory poisoning.** A session that read untrusted content, such as a web page, has its memories quarantined until a person reviews them. This works by tracking where content came from, not by asking a model whether text looks malicious.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    agents["Claude Code, Codex, other MCP clients"]
+    gateway["brain gateway :7777<br/>14 MCP tools, 8 hook events, event worker"]
+    memory["Hindsight :8888<br/>memory banks: global and per repo"]
+    s1["System 1 worker :8011<br/>4B decision model"]
+    pg[("Postgres 18 + pgvector<br/>code graph, chunks, vectors, docs, memory")]
+    omlx["oMLX :8000<br/>embedder, reranker, extraction LLM"]
+
+    agents -->|"MCP and hooks"| gateway
+    gateway --> memory
+    gateway --> s1
+    gateway --> pg
+    gateway --> omlx
+    memory --> pg
+    memory --> omlx
 ```
-Claude Code ──MCP http://127.0.0.1:7777/mcp──► brain-gateway (8 tools + hook endpoints + event worker)
-     │  hooks (curl, fail-open)                    │
-     └──────────────► /hooks/<event> ──────────────┤
-                       ┌───────────────────────────┼─────────────────────────────┐
-                 MEMORY (Hindsight :8888)     CODE (Postgres `code`)        DOCS (Postgres `docs`)
-                 banks global + repo-<slug>   SCIP graph, chunks, BM25,     markdown section trees,
-                 facts/decisions/prefs        vectors, Hebbian links        node search; Claude walks
-                       └──────────── Postgres 18 + pgvector (:5432, SCRAM, per-service roles) ──┘
-                                    oMLX (:8000): embedder + reranker + extraction LLM, all on demand
-                                    mirror/ (git, Markdown) + backups/ (pg_dump ×14) = source of truth
-```
 
-## Models (locked 2026-11-22/23; see EVAL.md)
+A search goes through these steps:
 
-| Role | Model | Resident |
+1. **Route.** Deterministic rules decide whether this is a symbol lookup, a caller query, a stack trace or an open question. Exact lookups go straight to the graph.
+2. **Search in parallel.** Open questions run through BM25, symbol matching and dense vectors, and the results are combined with reciprocal rank fusion.
+3. **Rerank only when needed.** If two independent searches already agree on the top result, the reranker is skipped. That took the p50 from 416 ms to 147 ms with no loss of quality.
+4. **Check against disk.** Returned spans are compared with the current file before the agent sees them.
+
+| Layer | Built with |
+|---|---|
+| Gateway, CLI and hooks | Python 3.13, MCP, asyncio |
+| Storage | Postgres 18, pgvector (HNSW, half precision), 14 SQL migrations |
+| Code graph | SCIP (scip-python, scip-clang, rust-analyzer), tree-sitter, my [GraphKV engine](https://github.com/Aqwerty321/GraphKV-Engine) |
+| Models | MLX through [oMLX](https://github.com/jundot/omlx), all loaded on demand and unloaded when idle |
+| Memory extraction | [Hindsight](https://github.com/vectorize-io/hindsight), running on a local LLM |
+| Operations | launchd services, nightly reindex and backup, weekly restore test, `brain doctor` |
+
+## What I learned about models
+
+Each model was chosen by testing it inside the real pipeline, on this machine. Standalone rankings didn't always hold up there.
+
+| Job | Chosen | Rejected, and why |
 |---|---|---|
-| Embedder | Qwen3-Embedding-4B 8-bit, Matryoshka 1024 dims (code chunks, memories, queries) | on demand, 10 min idle unload, 4.2 GB |
-| Reranker | Qwen3-Reranker-0.6B bf16 (converted from the official checkpoint; recipe verified against transformers) | on demand, 10 min idle unload, 1.3 GB |
-| Extraction LLM | Qwen3.5-9B 4-bit, thinking off, schema-enforced JSON (won the bake-off on Hindsight's real retain pipeline; the 14B and Gemma-4-12B don't fit the RAM budget) | on demand, 5 min idle unload, 5.6 GB |
+| Embeddings | Qwen3-Embedding-4B, 8-bit | **Qwen3-Embedding-8B** won the standalone test (nDCG 0.625 against 0.572) but lost in the full pipeline (0.842 against 0.852) |
+| Reranking | Qwen3-Reranker-0.6B | **The 4B version** gained 0.017 nDCG for 7× the latency. **zerank-2** tied the 0.6B at 3× the memory |
+| Fact extraction | Qwen3.5-9B, 4-bit | **Qwen3-14B** peaked at 18 GB and finished 7 of 10 documents, against 9 of 10. **Gemma-4-12B** didn't fit in memory |
+| Fast routing decisions | StartLux-4B, 4-bit | **Kev-4B** scored lower on intent (0.77 against 0.85) and agent decisions (0.39 against 0.78) |
 
-Measured (EVAL.md):
-- **`code_context`:** p50 147 ms / p95 535 ms (adaptive rerank), nDCG@10 0.852 on 153 code questions.
-- **`recall`** on stratakinesis (27 questions), by preset:
-  - fast: p50 323 ms, hit@1 0.70;
-  - balanced: p50 409 ms, hit@1 0.82;
-  - deep: p50 602 ms, hit@1 0.85.
+- **Test the pipeline, not the model.** Fusion and reranking hide much of the difference between embedders: from the 0.6B to the 8B, the full pipeline's nDCG moved by only 0.02.
+- **Relevance is not recency.** A reranker scored an outdated fact 0.9993 and its correction 0.9957. Adding a small preference for newer memories raised first-place accuracy from 0.38 to 0.75, on a small set of 8 questions.
+- **Don't trust a small model's score on synthetic data.** The decision model got 85% of intents right on a generated test set. On 81 queries that agents had really sent, it wanted to skip retrieval for 26 of them, and all 26 needed it. It is now used only as advice unless its confidence is high, which brought wrong skips on those queries to zero.
+- **A timeout can look like a bad model.** The 9B's only failure was a 120-second limit designed for cloud APIs. All 36 of its completions had finished normally.
 
-  The default is **balanced** (the user's choice; `recall_default` in `config/brain.json`), and `recall(depth=…)` overrides it per call.
-- **RAM** (physical footprint, GiB): 1.9 idle (no model loaded), 8.2 while searching and 17.1 at peak (sum of lifetime peaks), against budgets of 12 steady and 18 peak.
-- **Cold start:** the embedder and reranker unload after 10 idle minutes (since 2026-12-05, the user's choice). The first search after that pays the load: recall 1.9 s instead of 0.43 s (EVAL.md).
+## What I learned about coding agents
 
-## Tools (MCP `brain`)
+**More subagents can mean more waste.** One session launched 196 subagents and used up a whole plan window. The transcripts showed 13,485 tool calls and 113 million characters of output, with one file read by 79 different agents. Every subagent now starts with a short brief that lists what its siblings have already read, and the orchestrator is told the running cost before it launches more.
 
-| Tool | Use |
+**Passing tests are not a review.** A second coding agent added the decision model and the index-sync code, and 198 tests passed. A follow-up review with Claude Code, plus fresh measurements, found:
+- every open-ended code search crashed on a missing import, which the tests and evals both bypassed;
+- the new model server accepted requests without a token;
+- the new routing step added 770 ms per search and changed the outcome of 0 of 8 queries;
+- a benchmark claiming large token savings was simulated, so I don't count it as evidence.
+
+The first two were fixed, and the routing step is off by default.
+
+**Vague prompts were not the expensive ones.** The theory was that loosely written briefs make subagents read more. Across 247 real subagents, both ways of predicting that did worse than chance (AUROC 0.32 and 0.35): detailed briefs usually came with the biggest tasks. The warning built on that idea is switched off.
+
+**Ideas that didn't survive measurement**
+
+| Idea | Result |
 |---|---|
-| `code_context(query_or_symbol)` | Exact navigation (Python and C/C++). Takes a symbol (`Class.method`), "what calls X", "what breaks if I change X" / "tests for X" (the tests that actually execute it when the repo has a coverage map), "outline of <file>", "subclasses of X", "largest / most-called functions [under <path>]", a stack trace or `file:line`, or a plain question. Returns verified spans (`ev:` evidence id; `fresh`/`stale`/`moved` checked against disk) and, for search hits, which arms found each (`why`). **Evidence bundle:** a body already shown in the same conversation context (main thread or one subagent, told apart by the PreToolUse hook's `agent_id`) within 10 minutes comes back as a reference with its exact lines; compaction and session start reset it. |
-| `recall(query, scope, token_budget, depth)` | Memory + code + docs in parallel, RRF-fused, reranked **once** by the cross-encoder on each candidate's best-matching passage. `depth`: fast / balanced / deep (8 / 16 / 40 candidates). Provisional memories rank slightly lower; repo items slightly higher. Docs hits show the matching sentence. Every hit shows its final score; the header counts each layer and says `DOWN` (with the reason) when a layer failed, so missing memories never look like an empty answer. |
-| `retain(content, kind, scope)` | Store a fact / decision / preference / observation / constraint. Secrets are redacted or refused; stored as *provisional*. A rule that looks like an earlier one is judged by the local LLM in the background; a replacement opens a supersede proposal (`brain review`, `review()`). |
-| `reflect(question, scope)` | Synthesised answer over memories (local LLM). |
-| `doc_tree(doc)` / `doc_read('<doc>:<node>')` | Walk a document's section tree (one-line LLM summaries of long sections, written in the background the first time a tree is asked for), read a section. Markdown and PDF (`brain index-doc`). |
-| `forget(id)` / `review()` | Governance: delete your own retain; list proposals and provisional items. |
+| Add graph neighbours (PageRank) to code search | MRR fell from 0.825 to 0.810; off |
+| Batch the reranker | 1.1–1.2× faster, but the top 10 changed on 18 of 40 queries; reverted |
+| Replace pgvector with a compressed index | Faster search, but recall fell 2.4% and search was already under 5 ms; not adopted |
+| Give doc summaries the same weight as titles | Helped the docs test but cut recall on another repo from 0.811 to 0.671; weight lowered |
 
-Scope: inside a repo registered with `brain add-repo`, a local-scope MCP entry sends `X-Brain-Repo`, so the tools default to `global + repo-<slug>`. Elsewhere, the user-scope entry means `global` only.
+**A bug worth describing.** The model server unloaded a 9B model while other requests were running and never gave back about 7.7 GB. The Mac began to swap, a test run hung for 16 minutes, and database transactions stayed open for 47. A [watchdog](gateway/brain/omlx_guard.py) now compares the server's real memory footprint with what its loaded models need, and restarts it only when it is idle, over the limit twice in a row, and no heavy job is running.
 
-## Hooks (installed with `brain hooks-install`)
+## How it was built
 
-| Hook | What it does |
+I wrote the [original brief](brain-master-prompt.md), set the memory and latency budgets, and made the calls where quality traded against speed. Claude Code wrote most of the code: almost every commit names it as co-author. A second agent contributed the decision-model work, reviewed as described above.
+
+The rules that kept that workable:
+
+- **Every change needs an eval result, or it is reverted.** A weekly job reruns the evals and appends the results to EVAL.md, whether they went up or down.
+- **Benchmark last, on an idle machine.** `brain pause` stops the services and `brain quiet-check` confirms that the machine is quiet before anything is timed.
+- **Record where reality differed from the plan.** [NOTES.md](NOTES.md) covers that, and [PATCHES.md](PATCHES.md) lists every change to a forked project with its measured effect.
+
+## Results in full
+
+From the weekly self-evaluation of 2026-12-23:
+
+| Suite | Questions | Result | p50 / p95 |
+|---|---|---|---|
+| Code search | 153 | recall@10 0.935 · nDCG@10 0.852 · MRR 0.825 | 140 / 527 ms |
+| Recall, stratakinesis | 27 | hit@1 0.74 · hit@3 0.89 · MRR 0.82 | 427 / 446 ms |
+| Recall, GraphKV | 26 | hit@1 0.77 · hit@3 0.89 · MRR 0.82 | 399 / 415 ms |
+| Recall, brain | 26 | hit@1 0.39 · hit@3 0.58 · MRR 0.52 | 446 / 460 ms |
+| Docs search | 41 | hit@1 0.54 · hit@3 0.63 · MRR 0.63 | 3 ms p50 |
+
+How code search improved on the same 153 questions:
+
+| Pipeline | nDCG@10 | recall@10 | p50 |
+|---|---|---|---|
+| Keyword and symbol search only | 0.725 | 0.843 | 7 ms |
+| Plus 4B embeddings | 0.826 | 0.915 | 129 ms |
+| Plus reranking every query | 0.852 | 0.935 | 416 ms |
+| **Plus skipping the reranker when searches agree** | **0.852** | **0.935** | **147 ms** |
+
+## Limitations
+
+- **The test sets are small, and partly machine-written.** They hold 26 to 153 questions each. A local LLM wrote the open-ended code questions and the docs questions, and templates produced the rest of the code set.
+- **Real use scores lower than the test sets.** In the week to 2026-12-15, agents went on to open or edit one of the returned results in 55% of the 40 searches that could be judged.
+- **brain is worst at recalling itself.** Its own recall set has slipped from 0.65 to 0.58 hit@3 since November, and I haven't fixed that yet.
+- **Peak memory is over budget on paper.** On 2026-12-25 `brain doctor` put the sum of the services' lifetime peaks at 19.3 GB, against an 18 GB budget. That is an upper bound, because the peaks need not coincide.
+- **The first search after an idle spell is slow,** at about 1.9 seconds, while the models load.
+- **The full offline test is still to be run.** A rehearsal with the network on passed every step and found no external connections, but the run with Wi-Fi off hasn't been done.
+
+## Running it
+
+This is my working setup, not a packaged product. A fresh clone won't run as it stands: paths assume `~/brain` on an Apple silicon Mac, and the forked projects in `vendor/`, the model weights and the virtual environments aren't in this repository. [NOTES.md](NOTES.md) lists the pinned upstream commits, and [PATCHES.md](PATCHES.md) describes the patches on top of them.
+
+On a machine that is set up:
+
+```bash
+brain install          # services, MCP entries, hooks and skills
+brain add-repo PATH    # index a repository and create its memory bank
+brain doctor           # health, memory budget, network exposure, index and backup age
+brain eval all         # rerun the evaluations
+```
+
+To run the tests, which need the local Postgres database:
+
+```bash
+cd gateway && python -m pytest -q
+```
+
+| Where to look | What's there |
 |---|---|
-| SessionStart | Unknown git repo: bootstraps it in the background (index, docs, profile, backfills). Known repo: injects the last working-state snapshot (after compaction/resume: the exact one), index status + repo commands, and an index of the repo's rules (lead of each) and ADR decisions. |
-| PreCompact | Saves a deterministic working-state snapshot from the transcript (requests, plan + statuses, files edited/read, failing commands). Returns compaction instructions that preserve them. Clears the session's guardrail and evidence-bundle state, since the earlier notes and bodies leave the context. |
-| PreToolUse | **First Edit/Bash of a session that never got the SessionStart brief** (the desktop app can restart a session under a new id without running SessionStart): delivers the brief once. **Edits:** warns with recorded constraints/decisions that mention the file, once per file per session; a memory shown for 3 files goes quiet for the session, and memories that keep going quiet rank lower (`brain review` lists them). **Bash:** commands that would delete, publish, deploy, migrate or rewrite shared history (force-push, publish, deploy, migrations, `rm -rf` outside temp, …) get deploy-safety context: the repo's rules and decisions, deploy-related first, plus failing test runs from the last 12 h (once an hour per session). A command is judged by what it runs (`brain/shellcmd.py`): words in heredoc data, quoted arguments or read-only viewers (`grep deploy`, `echo …`) don't count. `git commit` with secrets in the staged diff (brain's patterns plus gitleaks, when installed) is denied; pushes to protected branches ask. **retain:** binds the content hash to the session (taint). |
-| PostToolUse | Records which spans were read/edited (feeds Hebbian learning), test runs, failing test runs (a runner's own summary line, e.g. `pytest | tail` whose exit status the pipe hid), and untrusted reads (web, external MCP, remote fetches; the browser pane only off-loopback), which quarantine that session's retains. Every memory derived from a session also scans its transcript (`taint.transcript_taint`: its subagents, and an earlier session whose history a restart copied in), which catches reads the hooks missed; a retain no hook tied to a session is quarantined too. |
-| PostToolUseFailure | A call that failed, which PostToolUse never sees: for Bash, every command that exited non-zero. A failing test run counts as a test run for the verification gate and lands in `code.failures`; output the model still saw (a failing `curl`) taints the session, even when the call was interrupted. A command counts as a test run by what it executes (`shellcmd.runs_tests`): `git commit -m "fix pytest"`, `pip install pytest` and comments don't. |
-| Stop | Verification gate: code edited in a registered repo after the last test run blocks the stop once, asking for the affected tests or an explicit "not run". |
-| SessionEnd | Snapshot plus a queued, redacted conversation condensate, retained as a provisional observation (decisions get extracted by Hindsight); quarantined when the session's transcript shows untrusted reads. |
-
-## Operate
-
-```
-brain doctor          services, 127.0.0.1-only binds, physical-footprint RAM vs budget, external-connection check, hooks,
-                      index staleness, governance queue, backup age + last restore test, heavy-job lease + memory
-                      pressure, every `brain` MCP entry's URL/token and the hook matchers' tools vs what the gateway serves
-brain status          + repos, vectors, memory governance counts
-brain add-repo PATH   index code (SCIP: Python via scip-python, C/C++ via scip-clang, Rust via rust-analyzer; tree-sitter
-                      definitions for JS/TS, Go, Java, Ruby, shell and more) + docs (+ vectors once models are locked), create the bank, register MCP (local scope)
-brain reindex SLUG    incremental (unchanged files untouched; history kept via valid_to)
-brain bootstrap [PATH] index + profile + backfill a repo (ADR decisions, rule sections, past sessions); --dry-run
-brain review          list provisional/quarantined memories, open supersede proposals and noisy guardrails;
-                      --approve ID… / --reject ID… (reject = delete); --accept-proposal N… / --dismiss-proposal N…;
-                      --retaint re-checks session memories (provisional and quarantined) against their transcripts
-brain eval [SUITE]    code | recall | docs | usage | all on the real pipeline; --record appends dated rows to EVAL.md
-                      (the nightly job runs all of them weekly)
-brain coverage-map S  map tests to the lines they execute (the repo's own tests under pytest-cov); --enable = weekly
-brain index-doc FILE  index a Markdown or PDF spec/paper outside any repo as a global doc (--summarize: summaries now)
-brain docs-summarize  one-line local-LLM summaries for long doc sections (--doc X | --repo R)
-brain backup          Markdown mirror commit + pg_dump (14 dailies); --restore-test restores the newest dump into a scratch
-                      database and compares row counts with the live one (the nightly job does it weekly)
-brain nightly         under the heavy-job lease: reindex code + docs + missing vectors, queue ADRs new or edited since the last run
-                      as decisions; then prune decayed Hebbian
-                      links, re-check session memories' taint (tighten only), then auto-promote
-                      provisional > 7 days, mirror, backup, weekly restore test (LaunchAgent 03:30)
-brain lock-models     write the model choice to models.json + hindsight.env + oMLX settings; restarts oMLX and Hindsight
-brain rotate-token    new gateway token in secrets.env, the MCP entries (user + per-repo) and hooks; restarts the gateway; proves the old token gets 403.
-                      Hooks switch at once; sessions already running lose brain's tools until they restart or resume (it lists them)
-scripts/offline-proof.sh   with Wi-Fi OFF: restart everything offline, exercise every layer, fail on any non-loopback socket
-scripts/reboot-check.sh    after a reboot: every service came back by itself, doctor, live recall
-```
-
-Heavy jobs (bootstrap, the session-start refresh when HEAD moved, nightly, restore test) hold one lease, a Postgres advisory
-lock that a crashed holder releases, and never start under *critical* memory pressure; LLM extraction events wait the same
-way. ("Warning" is this Mac's steady state with the models resident, so gating on "normal" would stall the nightly job.)
-On start the gateway applies pending migrations and reconciles: runs a restart cut short are marked interrupted, and their
-repos, plus any repo with chunks missing vectors, are refreshed.
-
-Services are LaunchAgents (`launchd/*.plist`, installed by `scripts/install-launchd.sh`). Logs go to `~/Library/Logs/brain/`. Postgres runs via `brew services` (postgresql@18).
-
-## Where things are
-
-`NOTES.md` (reality vs the master prompt) · `PATCHES.md` (every vendored-source change) · `EVAL.md` (every measured decision) · `ROADMAP.md` (improvement queue) · `docs/` (design: code-layer, gateway events, agent capabilities) · `gateway/` (the `brain` package) · `eval/` (harness + datasets) · `vendor/` (pinned forks; GraphKV on `brain/code-layer`).
+| [docs/reference.md](docs/reference.md) | Every tool, hook and command |
+| [EVAL.md](EVAL.md) | Every experiment and its result |
+| [docs/code-layer.md](docs/code-layer.md) | How the code graph and search work |
+| [docs/system1.md](docs/system1.md) | The decision model and its benchmark |
+| [ROADMAP.md](ROADMAP.md) | What's done, what's next and what was ruled out |
+| [gateway/](gateway/) and [eval/](eval/) | The code, and the evaluation harness with its datasets |

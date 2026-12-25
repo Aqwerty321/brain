@@ -1,6 +1,6 @@
 # brain: build report (2026-11-23)
 
-What was built against `brain-master-prompt.md`, the numbers behind each choice, what is still open, and the decisions that are yours. Operating details are in `README.md`, every measurement in `EVAL.md`, and every divergence from the master prompt in `NOTES.md`.
+What was built against `brain-master-prompt.md`, the numbers behind each choice, what is still open, and the decisions that are yours. Operating details are in `docs/reference.md`, every measurement in `EVAL.md`, and every divergence from the master prompt in `NOTES.md`.
 
 ## 1. What runs
 
