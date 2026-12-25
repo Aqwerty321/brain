@@ -176,3 +176,7 @@ cd gateway && python -m pytest -q
 | [docs/system1.md](docs/system1.md) | The decision model and its benchmark |
 | [ROADMAP.md](ROADMAP.md) | What's done, what's next and what was ruled out |
 | [gateway/](gateway/) and [eval/](eval/) | The code, and the evaluation harness with its datasets |
+
+## License
+
+[MIT](LICENSE). It covers the code in this repository; the forked projects, models and tools it runs on keep their own licenses.
