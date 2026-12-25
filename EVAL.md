@@ -539,3 +539,16 @@ Both scorers are below chance. Briefs that name more files and lines lead to *mo
 | 2026-12-06 | recall | stratakinesis 27 q (balanced) | hit@1 0.78 · hit@3 0.89 · MRR 0.84 · ceiling 0.96 | 420 / 443 |
 | 2026-12-06 | docs | eval-stratakinesis 41 q | hit@1 0.54 · hit@3 0.63 · MRR 0.63 | 2.3 / - |
 | 2026-12-06 | usage | last 7 d, 34 of 40 retrievals judgeable | used@1 0.32 · used@3 0.47 · used@any 0.59 · MRR 0.41, 14 misses | - |
+| 2026-12-15 | code | eval-stratakinesis 153 q | recall@10 0.935 · nDCG@10 0.852 · MRR 0.825 · route 1.00 | 141.1 / 528.4 |
+| 2026-12-15 | recall | brain 26 q (balanced) | hit@1 0.39 · hit@3 0.58 · MRR 0.52 · ceiling 0.89 | 442 / 469 |
+| 2026-12-15 | recall | graphkv 26 q (balanced) | hit@1 0.77 · hit@3 0.89 · MRR 0.82 · ceiling 1.00 | 401 / 419 |
+| 2026-12-15 | recall | stratakinesis 27 q (balanced) | hit@1 0.78 · hit@3 0.89 · MRR 0.84 · ceiling 1.00 | 422 / 445 |
+| 2026-12-15 | docs | eval-stratakinesis 41 q | hit@1 0.54 · hit@3 0.63 · MRR 0.63 | 2.4 / - |
+| 2026-12-15 | usage | last 7 d, 40 of 70 retrievals judgeable | used@1 0.30 · used@3 0.53 · used@any 0.55 · MRR 0.41, 18 misses | - |
+| 2026-12-15 | usage | code_context aliases off vs on, 23 real queries | used@1 0.48 vs 0.48 · used@any 0.56 vs 0.56 | - |
+| 2026-12-23 | code | eval-stratakinesis 153 q | recall@10 0.935 · nDCG@10 0.852 · MRR 0.825 · route 1.00 | 139.9 / 526.8 |
+| 2026-12-23 | recall | brain 26 q (balanced) | hit@1 0.39 · hit@3 0.58 · MRR 0.52 · ceiling 0.89 | 446 / 460 |
+| 2026-12-23 | recall | graphkv 26 q (balanced) | hit@1 0.77 · hit@3 0.89 · MRR 0.82 · ceiling 1.00 | 399 / 415 |
+| 2026-12-23 | recall | stratakinesis 27 q (balanced) | hit@1 0.74 · hit@3 0.89 · MRR 0.82 · ceiling 1.00 | 427 / 446 |
+| 2026-12-23 | docs | eval-stratakinesis 41 q | hit@1 0.54 · hit@3 0.63 · MRR 0.63 | 3.0 / - |
+| 2026-12-23 | usage | last 7 d, 3 of 5 retrievals judgeable | used@1 0.67 · used@3 0.67 · used@any 0.67 · MRR 0.67, 1 misses | - |
