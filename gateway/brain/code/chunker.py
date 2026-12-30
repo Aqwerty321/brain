@@ -25,8 +25,9 @@ class Chunk:
 
 
 def qualified_name(graph: ScipGraph, key: str) -> str:
-    parts, k = [], key
-    while k and k in graph.symbols:
+    parts, k, seen = [], key, set()
+    while k and k in graph.symbols and k not in seen:   # a parent cycle must end the name, not fill the memory
+        seen.add(k)
         s = graph.symbols[k]
         if s.kind == "module":
             break
